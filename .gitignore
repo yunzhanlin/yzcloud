@@ -11,3 +11,5 @@
 !/ui/index.html
 !/ui/style.css
 !/package-linux-amd64.sh
+!/ids.go
+!/ids_test.go

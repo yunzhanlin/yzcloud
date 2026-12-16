@@ -81,6 +81,8 @@ func (d *dashboard) logActivity(name, action, result, id string) {
 type snapshot struct {
 	Activities         []activity
 	MaintenanceEnabled bool
+	IDSEnabled         bool
+	NginxEnabled       bool
 	Maintenance        *maintenanceBatch
 	Inspection         *inspection
 	Revision           uint64
@@ -90,7 +92,7 @@ type snapshot struct {
 	Running            bool
 }
 type dashboard struct {
-	grants               string
+	grants, idsGrants    string
 	mu                   sync.Mutex
 	pendingFull          bool
 	manualAt             time.Time
@@ -396,6 +398,7 @@ func (d *dashboard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 func main() {
+	idsGrants := flag.String("ids-grants", "", "IDS 单次规则检查授权文件")
 	grants := flag.String("grants", "", "独立维护授权文件")
 	config := flag.String("config", "hosts.json", "主机配置")
 	port := flag.Int("port", 17862, "本机端口")
@@ -412,7 +415,7 @@ func main() {
 	if _, err = rand.Read(key[:]); err != nil {
 		log.Fatal(err)
 	}
-	d := &dashboard{grants: *grants, snap: snapshot{MaintenanceEnabled: *grants != ""}, config: *config, hosts: hosts, address: ln.Addr().String(), key: hex.EncodeToString(key[:]), client: client()}
+	d := &dashboard{grants: *grants, idsGrants: *idsGrants, snap: snapshot{MaintenanceEnabled: *grants != "" || *idsGrants != "", IDSEnabled: *idsGrants != "", NginxEnabled: *grants != ""}, config: *config, hosts: hosts, address: ln.Addr().String(), key: hex.EncodeToString(key[:]), client: client()}
 	fmt.Printf("http://%s/#%s\n", d.address, d.key)
 	go func() {
 		for {

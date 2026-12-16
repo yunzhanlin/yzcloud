@@ -11,9 +11,10 @@
 <label>告警阈值 <input type="number" min="1" max="100" id="warn" placeholder="原值"> %</label>
 <button id="apply" disabled>保存设置</button><span id="notice" role="status"></span>
 </section>
-<section id="maintenance" hidden aria-label="Nginx 批量维护">
-<strong>Nginx 维护</strong>
-<select id="operation" aria-label="维护操作"><option value="nginx-check">检查配置</option><option value="nginx-reload">重载配置</option></select>
+<section id="maintenance" hidden aria-label="跨主机维护">
+<strong>跨主机维护</strong>
+<select id="operation" aria-label="维护操作"><option value="nginx-check">Nginx 检查配置</option><option value="nginx-reload">Nginx 重载配置</option><option value="ids-sync">IDS 规则同步</option></select>
+<label id="rollingLabel" hidden><input type="checkbox" id="rolling" checked>逐台重载，异常停止</label>
 <button id="preview">预检所选</button><span id="phase" role="status"></span>
 <button id="execute" hidden>确认执行</button><button id="reconcile" hidden>查询原回执</button>
 <button id="exportMaintenance" hidden>导出维护记录</button>

@@ -42,15 +42,19 @@ type operation struct {
 	Name, ID, Plan, State string
 	Expires               int64
 	peer                  host
+	ids                   syncReceipt
+	Sequence              uint64 `json:",omitempty"`
 	expected              nativeRequest
 }
 type maintenanceBatch struct {
 	ID, Command, State string
+	Rolling            bool
 	Deadline           time.Time
 	Rows               []operation
 }
 type maintenanceInput struct {
 	Action, ID, Command, Confirm string
+	Rolling                      bool
 	Names                        []string
 }
 
@@ -143,7 +147,7 @@ func (o *operation) run(c *http.Client, query bool) {
 }
 
 func (d *dashboard) maintain(w http.ResponseWriter, r *http.Request) {
-	if d.grants == "" || r.Method != "POST" || r.Header.Get("Origin") != "http://"+d.address || r.Header.Get("Content-Type") != "application/json" {
+	if d.grants == "" && d.idsGrants == "" || r.Method != "POST" || r.Header.Get("Origin") != "http://"+d.address || r.Header.Get("Content-Type") != "application/json" {
 		w.WriteHeader(403)
 		return
 	}
@@ -168,25 +172,28 @@ func (d *dashboard) maintain(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "请先核对上一批回执", 409)
 			return
 		}
-		if len(in.Names) < 1 || len(in.Names) > 64 || (in.Command != "nginx-check" && in.Command != "nginx-reload") {
+		if len(in.Names) < 1 || len(in.Names) > 64 || (in.Command != "nginx-check" && in.Command != "nginx-reload" && in.Command != "ids-sync") || in.Rolling && in.Command != "nginx-reload" {
 			http.Error(w, "请选择主机和维护操作", 400)
 			return
 		}
-		grants, e := readHosts(d.grants)
+		grants, e := readHosts(d.grantFile(in.Command))
 		if e != nil {
 			http.Error(w, "维护授权文件无效", 409)
 			return
 		}
-		b = maintenanceBatch{ID: identifier(), Command: in.Command}
+		b = maintenanceBatch{ID: identifier(), Command: in.Command, Rolling: in.Rolling}
 		seen := map[string]bool{}
 		for _, name := range in.Names {
 			idx := slices.IndexFunc(d.hosts, func(h host) bool { return h.Name == name })
 			j := slices.IndexFunc(grants, func(h host) bool { return h.Name == name })
-			if idx < 0 || j < 0 || d.hosts[idx].URL != grants[j].URL || d.hosts[idx].Token == grants[j].Token || seen[strings.TrimRight(grants[j].URL, "/")] {
+			if idx < 0 || j < 0 || d.hosts[idx].URL != grants[j].URL || d.hosts[idx].Token == grants[j].Token || seen[strings.TrimRight(grants[j].URL, "/")] || in.Command == "ids-sync" && seen[grants[j].Token] {
 				http.Error(w, "主机重复、地址不符或缺少独立维护授权", 409)
 				return
 			}
 			seen[strings.TrimRight(grants[j].URL, "/")] = true
+			if in.Command == "ids-sync" {
+				seen[grants[j].Token] = true
+			}
 			b.Rows = append(b.Rows, operation{Name: name, ID: identifier(), State: "等待核对", peer: grants[j]})
 		}
 	case "execute", "query":
@@ -201,7 +208,7 @@ func (d *dashboard) maintain(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "计划已过期或确认不匹配", 409)
 				return
 			}
-			grants, e := readHosts(d.grants)
+			grants, e := readHosts(d.grantFile(b.Command))
 			for _, o := range b.Rows {
 				if e != nil || !slices.Contains(grants, o.peer) || o.Expires <= time.Now().Unix() {
 					http.Error(w, "维护授权已变化，请重新预检", 409)
@@ -230,9 +237,21 @@ func (d *dashboard) processMaintenance(b maintenanceBatch, action string) {
 	defer c.CloseIdleConnections()
 	var wg sync.WaitGroup
 	slots := make(chan struct{}, 4)
+	stopped := false
 	for i := range b.Rows {
 		o := &b.Rows[i]
 		if action == "query" && o.State != "待核对" {
+			continue
+		}
+		if b.Rolling && action == "execute" {
+			if stopped || time.Now().After(b.Deadline) {
+				o.State = "批次已停止，未执行"
+				continue
+			}
+			o.run(c, false)
+			if o.State != "已提交重载信号" {
+				stopped = true
+			}
 			continue
 		}
 		wg.Add(1)
@@ -241,13 +260,17 @@ func (d *dashboard) processMaintenance(b maintenanceBatch, action string) {
 			slots <- struct{}{}
 			defer func() { <-slots }()
 			if action == "plan" {
-				if o.preview(c, b.Command) {
+				if (b.Command == "ids-sync" && o.idsPreview(c)) || (b.Command != "ids-sync" && o.preview(c, b.Command)) {
 					o.State = "预检通过"
 				} else {
 					o.State = "授权或计划无效"
 				}
 			} else {
-				o.run(c, action == "query")
+				if b.Command == "ids-sync" {
+					o.idsRun(c, action == "query")
+				} else {
+					o.run(c, action == "query")
+				}
 			}
 		}()
 	}
@@ -275,13 +298,20 @@ func (d *dashboard) processMaintenance(b maintenanceBatch, action string) {
 	}
 	d.mu.Lock()
 	phase := map[string]string{"plan": "预检", "execute": "执行", "query": "核对"}[action]
-	command := map[string]string{"nginx-check": "检查配置", "nginx-reload": "重载配置"}[b.Command]
+	command := map[string]string{"nginx-check": "Nginx 检查配置", "nginx-reload": "Nginx 重载配置", "ids-sync": "IDS 规则同步"}[b.Command]
 	for i, o := range b.Rows {
 		if action == "query" && d.snap.Maintenance.Rows[i].State != "待核对" {
 			continue
 		}
-		d.logActivity(o.Name, phase+" · Nginx "+command, o.State, o.ID)
+		d.logActivity(o.Name, phase+" · "+command, o.State, o.ID)
 	}
 	d.snap.Maintenance = &b
 	d.mu.Unlock()
+}
+
+func (d *dashboard) grantFile(command string) string {
+	if command == "ids-sync" {
+		return d.idsGrants
+	}
+	return d.grants
 }

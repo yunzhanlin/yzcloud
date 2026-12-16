@@ -185,20 +185,25 @@ el('retry').onclick=()=>{
 function showMaintenance(){
  el('scope').textContent=data.MaintenanceEnabled?'已配置受限维护':'远端只读'
  el('maintenance').hidden=!data.MaintenanceEnabled||view!=='hosts'
+ const operation=el('operation')
+ for(const option of operation.options)option.disabled=option.hidden=option.value==='ids-sync'?!data.IDSEnabled:!data.NginxEnabled
+ if(data.MaintenanceEnabled&&operation.selectedOptions[0]?.disabled)operation.value=data.IDSEnabled?'ids-sync':'nginx-check'
+ el('rollingLabel').hidden=operation.value!=='nginx-reload'
  const batch=data.Maintenance
  if(!batch)return
- const title=batch.Command==='nginx-reload'?'重载配置':'检查配置'
+ const title=batch.Command==='ids-sync'?'IDS 规则同步':batch.Command==='nginx-reload'?(batch.Rolling?'逐台重载':'并发重载'):'检查配置'
  const ready=batch.State==='待确认'
  const expired=ready&&Date.now()>=Date.parse(batch.Deadline)
  el('phase').textContent=title+' · '+batch.Rows.length+' 台 · '+(expired?'计划已过期':batch.State)+(ready&&!expired?'（截止 '+stamp(batch.Deadline)+'）':'')
  el('execute').hidden=!ready||expired
  el('execute').disabled=saving
  el('reconcile').hidden=batch.State!=='待核对'
+ el('reconcile').textContent=batch.Command==='ids-sync'?'查询同步结果':'查询原回执'
  el('reconcile').disabled=saving
  el('exportMaintenance').hidden=batch.State==='处理中'
  el('receipts').replaceChildren(...batch.Rows.map(row=>{
   const li=node('li','')
-  li.append(node('span',row.Name),node('span',row.State,/失败|无效|待核对|未执行/.test(row.State)?'offline':''),node('code',row.Plan?'计划 '+row.Plan.slice(0,12):'—'),node('code','请求 '+row.ID))
+  li.append(node('span',row.Name+(row.Sequence?' · 第 '+row.Sequence+' 期':'')),node('span',row.State,/失败|无效|待核对|未执行/.test(row.State)?'offline':''),node('code',row.Plan?'计划 '+row.Plan.slice(0,12):'—'),node('code','请求 '+row.ID))
   return li
  }))
 }
@@ -215,10 +220,11 @@ async function maintenance(body){
  }catch(e){issue.textContent=e.name==='Error'?e.message:'请求状态未知，请核对原批次';issue.hidden=false}
  finally{saving=false;await load()}
 }
-el('preview').onclick=()=>maintenance({Action:'plan',Command:el('operation').value,Names:[...selected]})
+el('operation').onchange=()=>{el('rollingLabel').hidden=el('operation').value!=='nginx-reload'}
+el('preview').onclick=()=>maintenance({Action:'plan',Command:el('operation').value,Rolling:el('operation').value==='nginx-reload'&&el('rolling').checked,Names:[...selected]})
 el('execute').onclick=()=>{
  const b=data.Maintenance
- const what=b.Command==='nginx-reload'?'提交 Nginx 重载信号':'检查 Nginx 配置'
+ const what=b.Command==='ids-sync'?'请求一次 IDS 规则更新（不启动采集）':b.Command==='nginx-reload'?(b.Rolling?'逐台提交 Nginx 重载，异常停止':'并发提交 Nginx 重载信号'):'检查 Nginx 配置'
  if(confirm('按已预检的名单'+what+'？\n'+b.Rows.map(r=>r.Name+' · '+r.Plan.slice(0,12)).join('\n')))maintenance({Action:'execute',ID:b.ID,Confirm:b.Command+' '+b.ID})
 }
 el('reconcile').onclick=()=>maintenance({Action:'query',ID:data.Maintenance.ID})

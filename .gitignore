@@ -1,0 +1,12 @@
+*
+!/.gitignore
+!/README.md
+!/go.mod
+!/main.go
+!/main_test.go
+!/settings.go
+!/settings_test.go
+!/ui/
+!/ui/app.js
+!/ui/index.html
+!/ui/style.css

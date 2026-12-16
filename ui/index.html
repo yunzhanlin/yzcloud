@@ -1,0 +1,15 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>云栈云控</title><link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script></head>
+<body><header><strong>云栈云控</strong><span>多主机监控</span><small>远端只读</small></header>
+<main>
+<section class="heading"><h1>主机概览</h1><span id="updated"></span><button id="refresh">刷新采样</button></section>
+<p id="error" role="alert" hidden></p>
+<section id="stats" aria-label="主机状态筛选"></section>
+<nav><button id="hosts" aria-pressed="true">服务器</button><button id="events" aria-pressed="false">状态记录</button><div><select id="group" aria-label="主机分组"><option value="">全部分组</option></select><input type="search" id="query" aria-label="搜索主机" placeholder="名称、分组或主机名"><button id="export">导出</button></div></nav>
+<section id="batch">
+<label><input type="checkbox" id="all"> 全选当前列表</label><span id="count"></span>
+<label>移至分组 <input id="target" placeholder="保持原分组" maxlength="96"></label>
+<label>告警阈值 <input type="number" min="1" max="100" id="warn" placeholder="原值"> %</label>
+<button id="apply" disabled>保存设置</button><span id="notice" role="status"></span>
+</section>
+<div class="scroll"><table><thead id="columns"></thead><tbody id="rows"></tbody></table></div>
+<footer id="hint"></footer></main></body></html>

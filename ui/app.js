@@ -1,0 +1,136 @@
+'use strict'
+const el=id=>document.getElementById(id)
+const key=location.hash.slice(1)||sessionStorage.getItem('session')
+history.replaceState(null,'','/')
+if(key)sessionStorage.setItem('session',key)
+let data,view='hosts',mode='',visible=[],pending=false,lastResponse=0
+const selected=new Set()
+let saving=false
+function selection(){
+ const size=selected.size
+ el('all').checked=!!size&&size===visible.length
+ el('all').indeterminate=!!size&&size<visible.length
+ el('all').disabled=!visible.length||saving
+ el('count').textContent='已选 '+size+' 台'
+ el('apply').disabled=!size||saving||!data||data.Running
+}
+const states={ok:'正常',warning:'告警',denied:'授权失效',offline:'连接失败',invalid:'采样异常'}
+const stamp=t=>new Date(t).toLocaleString('zh-CN',{hour12:false})
+const percent=v=>Number.isFinite(v)?v.toFixed(1)+'%':'—'
+function node(tag,text,cls){
+ const n=document.createElement(tag)
+ n.textContent=text
+ if(cls)n.className=cls
+ return n
+}
+function render(){
+ if(!data)return
+ const rows=data.Rows||[]
+ const group=el('group').value
+ const q=el('query').value.trim().toLowerCase()
+ const match=r=>(!group||r.Group===group)&&[r.Name,r.Group,r.Metrics?.hostname].some(v=>v?.toLowerCase().includes(q))
+ const filtered=rows.filter(match)
+ const active=r=>!mode||(mode==='bad'?!['ok','warning'].includes(r.State):r.State===mode)
+ const kinds=[['','全部'],['ok','正常'],['warning','资源告警'],['bad','连接或采样异常']]
+ el('stats').replaceChildren(...kinds.map(([k,title])=>{
+  const n=node('button',title)
+  n.setAttribute('aria-pressed',mode===k)
+  const total=filtered.filter(r=>!k||(k==='bad'?!['ok','warning'].includes(r.State):r.State===k)).length
+  n.append(node('b',total,k==='bad'&&total?'offline':total?k:''))
+  n.onclick=()=>{mode=k;view='hosts';render()}
+  return n
+ }))
+ const main=view==='hosts'
+ for(const v of ['hosts','events'])el(v).setAttribute('aria-pressed',v===view)
+ const heads=main?['主机 / 分组','状态','CPU','内存','磁盘','告警阈值','Nginx','响应时间','采样时间']:['变更时间','主机','状态','说明']
+ const header=document.createElement('tr')
+ header.append(...heads.map(x=>node('th',x)))
+ el('columns').replaceChildren(header)
+ const names=new Set(filtered.map(r=>r.Name))
+ visible=main?filtered.filter(active):(data.Events||[]).filter(r=>names.has(r.Name)).reverse()
+ el('batch').hidden=!main
+ const shown=new Set(visible.map(r=>r.Name))
+ for(const name of selected)if(!main||!shown.has(name))selected.delete(name)
+ selection()
+ const lines=visible.map(r=>{
+  const m=r.Metrics, tr=node('tr','')
+  const state=node('td',states[r.State],r.State)
+  if(!main){tr.append(node('td',stamp(r.At)),node('td',r.Name),state,node('td',r.Reason||'恢复正常'));return tr}
+  const title=node('td',r.Name)
+  const box=node('input','')
+  box.type='checkbox';box.checked=selected.has(r.Name);box.disabled=saving
+  box.setAttribute('aria-label','选择 '+r.Name)
+  box.onchange=()=>{if(box.checked)selected.add(r.Name);else selected.delete(r.Name);selection()}
+  title.prepend(box)
+  title.append(node('small',[r.Group,m?.hostname].filter(Boolean).join(' · ')))
+  if(r.Reason)state.append(node('small',r.Reason))
+  tr.append(title,state)
+  for(const v of [m?.cpu_percent,m?.memory_percent,m?.disk_percent])tr.append(node('td',percent(v),v>=r.Warn?'warning':''))
+  tr.append(node('td',r.Warn+'%'),node('td',m?.nginx_active==null?'—':m.nginx_active?'运行中':'已停止'),
+   node('td',r.State==='offline'?'—':r.Latency+' ms'),node('td',m?stamp(m.sampled_at):'—'))
+  return tr
+ })
+ if(!lines.length){const row=node('tr','');const cell=node('td','暂无记录');cell.colSpan=heads.length;row.append(cell);lines.push(row)}
+ el('rows').replaceChildren(...lines)
+ el('hint').textContent=main?'显示 '+visible.length+' 台 · 每 30 秒采样，未采集的指标显示为 —':'仅显示本次运行最近 200 次状态变化'
+ el('updated').textContent=data.Running?'正在采样…':data.Rows?'最近采样 '+stamp(data.Updated):'等待首次采样'
+ el('export').disabled=!visible.length
+ el('refresh').disabled=data.Running
+}
+async function load(refresh=false){
+ if(saving||pending||!refresh&&document.hidden)return
+ pending=true
+ try{
+  const res=await fetch(refresh?'/api/refresh':'/api/status',{method:refresh?'POST':'GET',headers:{Authorization:'Bearer '+key},signal:AbortSignal.timeout(8000)})
+  if(!res.ok)throw Error(res.status===401?'访问凭据无效，请使用当前启动地址':'读取失败')
+  data=await res.json()
+  if(!data.Rows||Date.now()-Date.parse(data.Updated)>120000){
+   if(data.Rows)throw Error('采样已过期')
+  }
+  if(data.Rows){
+   const prev=el('group').value
+   el('group').replaceChildren(new Option('全部分组',''))
+   for(const group of new Set(data.Rows.map(r=>r.Group)))el('group').append(new Option(group,group))
+   if(data.Rows.some(r=>r.Group===prev))el('group').value=prev
+  }
+  lastResponse=Date.now()
+  el('error').hidden=true;render()
+ }catch(e){
+  el('error').textContent=e.message;el('error').hidden=false
+  data=null;visible=[];selected.clear();selection();el('rows').replaceChildren();el('stats').replaceChildren();el('updated').textContent='';el('export').disabled=true;el('refresh').disabled=false
+ }finally{pending=false}
+}
+el('query').oninput=el('group').onchange=render
+for(const v of ['hosts','events'])el(v).onclick=()=>{view=v;mode='';render()}
+el('refresh').onclick=()=>load(true)
+el('export').onclick=()=>{
+ const blob=new Blob([JSON.stringify({updated:data.Updated,rows:visible},null,2)],{type:'application/json'})
+ const link=node('a','');link.href=URL.createObjectURL(blob);link.download='yzcloud-'+view+'.json';link.click();setTimeout(()=>URL.revokeObjectURL(link.href),1000)
+}
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)load()})
+load();setInterval(()=>{if(Date.now()-lastResponse>=2500)load()},3000)
+
+el('all').onchange=()=>{
+ selected.clear()
+ if(el('all').checked)for(const row of visible)selected.add(row.Name)
+ render()
+}
+el('apply').onclick=async()=>{
+ if(saving||pending||!data||!selected.size)return
+ const group=el('target').value.trim(),warn=el('warn'),notice=el('notice')
+ if(!warn.reportValidity())return
+ if(!group&&!warn.value){notice.textContent='请填写分组或阈值';return}
+ const body={Revision:data.Revision,Names:[...selected]}
+ if(group)body.Group=group
+ if(warn.value)body.Warn=warn.valueAsNumber
+ if(!confirm('修改 '+selected.size+' 台主机的本地设置？'+(group?' 分组 '+group:'')+(warn.value?' 阈值 '+warn.value+'%':'')))return
+ saving=true;render()
+ notice.textContent='正在保存'
+ try{
+  const res=await fetch('/api/settings',{method:'POST',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(8000)})
+  if(res.status!==204)throw Error([400,409].includes(res.status)?await res.text():'保存失败')
+  selected.clear();warn.value='';el('target').value=''
+  notice.textContent='已保存 '+body.Names.length+' 台'
+ }catch(e){notice.textContent=e.name==='Error'?e.message:'请求异常，请核对设置'}
+ finally{saving=false;await load()}
+}

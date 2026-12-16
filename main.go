@@ -1,0 +1,299 @@
+package main
+
+import (
+	"bytes"
+	"crypto/rand"
+	"crypto/subtle"
+	"embed"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"mime"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+)
+
+//go:embed ui/*
+var ui embed.FS
+
+type host struct {
+	Name  string `json:"name"`
+	Group string `json:"group"`
+	URL   string `json:"url"`
+	Token string `json:"token"`
+	Warn  int    `json:"warn"`
+}
+type metrics struct {
+	Hostname string    `json:"hostname"`
+	OS       string    `json:"os"`
+	Cores    int       `json:"cpu_cores"`
+	CPU      *float64  `json:"cpu_percent"`
+	RAM      *float64  `json:"memory_percent"`
+	Disk     *float64  `json:"disk_percent"`
+	CPUOK    *bool     `json:"cpu_available"`
+	RAMOK    *bool     `json:"memory_available"`
+	DiskOK   *bool     `json:"disk_percent_available"`
+	Nginx    *bool     `json:"nginx_active"`
+	Sampled  time.Time `json:"sampled_at"`
+}
+type result struct {
+	Name, Group, State, Reason string
+	Warn                       int
+	Latency                    int64
+	Metrics                    *metrics
+}
+type event struct {
+	At                  time.Time
+	Name, State, Reason string
+}
+type snapshot struct {
+	Revision uint64
+	Rows     []result
+	Events   []event
+	Updated  time.Time
+	Running  bool
+}
+type dashboard struct {
+	mu                   sync.Mutex
+	hosts                []host
+	snap                 snapshot
+	key, address, config string
+	client               *http.Client
+}
+
+var validKey = regexp.MustCompile("^[0-9a-f]{64}$")
+
+func readHosts(path string) ([]host, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > 128<<10 {
+		return nil, errors.New("配置需为私有文件，权限 0600，大小不超过 128 KiB")
+	}
+	d := json.NewDecoder(f)
+	d.DisallowUnknownFields()
+	var hosts []host
+	if d.Decode(&hosts) != nil || d.Decode(new(any)) != io.EOF || len(hosts) < 1 || len(hosts) > 64 {
+		return nil, errors.New("配置无效，需登记 1 至 64 台主机")
+	}
+	seen := map[string]bool{}
+	for i := range hosts {
+		h := &hosts[i]
+		h.Name = strings.TrimSpace(h.Name)
+		h.Group = strings.TrimSpace(h.Group)
+		if h.Group == "" {
+			h.Group = "默认分组"
+		}
+		if h.Warn == 0 {
+			h.Warn = 90
+		}
+		u, e := url.Parse(h.URL)
+		if h.Name == "" || len(h.Name) > 96 || len(h.Group) > 96 || seen[h.Name] || h.Warn < 1 || h.Warn > 100 || !validKey.MatchString(h.Token) || e != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" || len(h.URL) > 2048 || strings.ContainsAny(h.URL+h.Name+h.Group, "\r\n\x00#") || !(u.Scheme == "https" || u.Scheme == "http" && net.ParseIP(u.Hostname()).IsLoopback()) {
+			return nil, fmt.Errorf("第 %d 台主机无效，检查名称、地址、阈值和只读令牌", i+1)
+		}
+		seen[h.Name] = true
+	}
+	return hosts, nil
+}
+func client() *http.Client {
+	return &http.Client{Timeout: 6 * time.Second, Transport: &http.Transport{MaxResponseHeaderBytes: 16384, IdleConnTimeout: 45 * time.Second, TLSHandshakeTimeout: 4 * time.Second}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+}
+func fresh(t, now time.Time) bool {
+	return !t.Before(now.Add(-2*time.Minute)) && !t.After(now.Add(30*time.Second))
+}
+func poll(c *http.Client, h host) result {
+	r := result{Name: h.Name, Group: h.Group, Warn: h.Warn, State: "offline", Reason: "连接失败"}
+	req, err := http.NewRequest("GET", strings.TrimRight(h.URL, "/")+"/api/platform/agent?metrics=swap", nil)
+	if err != nil {
+		return r
+	}
+	req.Header.Set("Authorization", "Bearer "+h.Token)
+	req.Header.Set("Accept", "application/json")
+	start := time.Now()
+	res, err := c.Do(req)
+	if err != nil {
+		return r
+	}
+	defer res.Body.Close()
+	r.Latency = time.Since(start).Milliseconds()
+	if res.StatusCode == 401 || res.StatusCode == 403 {
+		r.State = "denied"
+		r.Reason = "授权失效"
+		return r
+	}
+	if res.StatusCode != 200 {
+		r.Reason = fmt.Sprintf("HTTP %d", res.StatusCode)
+		return r
+	}
+	r.State = "invalid"
+	r.Reason = "采样无效或过期"
+	media, _, _ := mime.ParseMediaType(res.Header.Get("Content-Type"))
+	raw, err := io.ReadAll(io.LimitReader(res.Body, 262145))
+	if err != nil || len(raw) > 262144 || media != "application/json" {
+		return r
+	}
+	var data struct {
+		Version string
+		Time    time.Time
+		Health  metrics
+	}
+	if json.Unmarshal(raw, &data) != nil || data.Version != "app-modules-1" || !fresh(data.Time, start) {
+		return r
+	}
+	m := data.Health
+	if !fresh(m.Sampled, start) || m.Cores < 1 || m.Cores > 65536 || len(m.Hostname) > 256 || len(m.OS) > 256 {
+		return r
+	}
+	evaluate(&r, m)
+	return r
+}
+func evaluate(r *result, m metrics) {
+	var issues []string
+	for _, x := range []struct {
+		label string
+		v     *float64
+		ok    *bool
+	}{{"CPU", m.CPU, m.CPUOK}, {"内存", m.RAM, m.RAMOK}, {"磁盘", m.Disk, m.DiskOK}} {
+		if x.ok == nil || *x.ok != (x.v != nil) || x.v != nil && (*x.v < 0 || *x.v > 100) {
+			return
+		}
+		if x.v == nil {
+			issues = append(issues, x.label+" 未采集")
+		} else if *x.v >= float64(r.Warn) {
+			issues = append(issues, x.label+" 达到阈值")
+		}
+	}
+	if m.Nginx != nil && !*m.Nginx {
+		issues = append(issues, "Nginx 未运行")
+	}
+	r.Metrics = &m
+	r.State = "ok"
+	r.Reason = ""
+	if len(issues) > 0 {
+		r.State = "warning"
+		r.Reason = strings.Join(issues, "、")
+	}
+}
+func (d *dashboard) refresh() {
+	d.mu.Lock()
+	if d.snap.Running || time.Since(d.snap.Updated) < 5*time.Second {
+		d.mu.Unlock()
+		return
+	}
+	d.snap.Running = true
+	d.mu.Unlock()
+	rows := make([]result, len(d.hosts))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 8)
+	for i, h := range d.hosts {
+		wg.Add(1)
+		go func() { defer wg.Done(); sem <- struct{}{}; defer func() { <-sem }(); rows[i] = poll(d.client, h) }()
+	}
+	wg.Wait()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	now := time.Now()
+	for i, r := range rows {
+		if len(d.snap.Rows) == 0 && r.State == "ok" {
+			continue
+		}
+		if i < len(d.snap.Rows) && d.snap.Rows[i].State == r.State && d.snap.Rows[i].Reason == r.Reason {
+			continue
+		}
+		d.record(r)
+	}
+	d.snap.Updated = now
+	d.snap.Running = false
+	d.snap.Rows = rows
+}
+func (d *dashboard) record(r result) {
+	d.snap.Events = append(d.snap.Events, event{time.Now(), r.Name, r.State, r.Reason})
+	if len(d.snap.Events) > 200 {
+		d.snap.Events = d.snap.Events[len(d.snap.Events)-200:]
+	}
+}
+func (d *dashboard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'none'")
+	if r.Host != d.address {
+		w.WriteHeader(403)
+		return
+	}
+	switch r.URL.Path {
+	case "/api/status", "/api/refresh", "/api/settings":
+		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+d.key)) != 1 {
+			w.WriteHeader(401)
+			return
+		}
+		if r.URL.Path == "/api/settings" {
+			d.settings(w, r)
+			return
+		}
+		if r.URL.Path == "/api/refresh" {
+			if r.Method != "POST" || r.Header.Get("Origin") != "http://"+d.address {
+				w.WriteHeader(403)
+				return
+			}
+			go d.refresh()
+		} else if r.Method != "GET" {
+			w.WriteHeader(405)
+			return
+		}
+		d.mu.Lock()
+		data, _ := json.Marshal(d.snap)
+		d.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.Write(data)
+	case "/", "/app.js", "/style.css":
+		name := r.URL.Path
+		if name == "/" {
+			name = "/index.html"
+		}
+		data, _ := ui.ReadFile("ui" + name)
+		http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(data))
+	default:
+		http.NotFound(w, r)
+	}
+}
+func main() {
+	config := flag.String("config", "hosts.json", "主机配置")
+	port := flag.Int("port", 17862, "本机端口")
+	flag.Parse()
+	hosts, err := readHosts(*config)
+	if err != nil {
+		log.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", *port))
+	if err != nil {
+		log.Fatal(err)
+	}
+	var key [32]byte
+	if _, err = rand.Read(key[:]); err != nil {
+		log.Fatal(err)
+	}
+	d := &dashboard{config: *config, hosts: hosts, address: ln.Addr().String(), key: hex.EncodeToString(key[:]), client: client()}
+	fmt.Printf("http://%s/#%s\n", d.address, d.key)
+	go func() {
+		for {
+			d.refresh()
+			time.Sleep(30 * time.Second)
+		}
+	}()
+	srv := http.Server{Handler: d, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second, WriteTimeout: 10 * time.Second, MaxHeaderBytes: 16384}
+	log.Fatal(srv.Serve(ln))
+}

@@ -177,6 +177,7 @@ el('retry').onclick=()=>{
 }
 
 function showMaintenance(){
+ el('scope').textContent=data.MaintenanceEnabled?'已配置受限维护':'远端只读'
  el('maintenance').hidden=!data.MaintenanceEnabled||view!=='hosts'
  const batch=data.Maintenance
  if(!batch)return

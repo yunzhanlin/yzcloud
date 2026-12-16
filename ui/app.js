@@ -31,7 +31,7 @@ function render(){
  const rows=data.Rows||[]
  const group=el('group').value
  const q=el('query').value.trim().toLowerCase()
- const match=r=>(!group||r.Group===group)&&[r.Name,r.Group,r.Metrics?.hostname].some(v=>v?.toLowerCase().includes(q))
+ const match=r=>(!group||r.Group===group)&&[r.Name,r.Group,r.Metrics?.hostname,r.Metrics?.os,r.Metrics?.arch,r.Metrics?.kernel].some(v=>v?.toLowerCase().includes(q))
  const filtered=rows.filter(match)
  const active=r=>!mode||(mode==='bad'?!['ok','warning','ids'].includes(r.State):r.State===mode)
  const kinds=[['','全部'],['ok','正常'],['warning','资源告警'],['bad','连接或采样异常']]
@@ -45,19 +45,26 @@ function render(){
   return n
  }))
  const main=view==='hosts', logs=view==='activities'
- for(const v of ['hosts','events','activities'])el(v).setAttribute('aria-pressed',v===view)
- const heads=main?['主机 / 分组','状态','CPU','内存','磁盘','告警阈值','Nginx','响应时间','采样时间']:logs?['操作时间','主机','操作','结果','请求编号']:['变更时间','主机','状态','说明']
+ for(const v of ['hosts','assets','events','activities'])el(v).setAttribute('aria-pressed',v===view)
+ const assets=view==='assets'
+ const heads=assets?['主机','系统','架构','内核','CPU 核数','内存','磁盘','交换空间','运行时间']:main?['主机 / 分组','状态','CPU','内存','磁盘','告警阈值','Nginx','响应时间','采样时间']:logs?['操作时间','主机','操作','结果','请求编号']:['变更时间','主机','状态','说明']
  const header=document.createElement('tr')
  header.append(...heads.map(x=>node('th',x)))
  el('columns').replaceChildren(header)
  const names=new Set(filtered.map(r=>r.Name))
- visible=main?filtered.filter(active):((logs?data.Activities:data.Events)||[]).filter(r=>names.has(r.Name)).reverse()
+ visible=(main||assets)?filtered.filter(active):((logs?data.Activities:data.Events)||[]).filter(r=>names.has(r.Name)).reverse()
  el('batch').hidden=!main
+ el('board').hidden=!main
+ if(main)renderBoard()
  const shown=new Set(visible.map(r=>r.Name))
  for(const name of selected)if(!main||!shown.has(name))selected.delete(name)
  selection()
  const lines=visible.map(r=>{
   const m=r.Metrics, tr=node('tr','')
+  if(assets){
+   for(const value of [r.Name,m?.os,m?.arch,m?.kernel,m?.cpu_cores,capacity(m?.memory_total),capacity(m?.disk_total),capacity(m?.swap_total),uptime(m?.uptime_seconds)])tr.append(node('td',value||'—'))
+   return tr
+  }
   if(logs){
    const result=states[r.Result]||r.Result
    const cls=states[r.Result]?r.Result:/失败|未知|无效|未执行/.test(result)?'offline':result==='待核对'?'warning':''
@@ -87,7 +94,7 @@ function render(){
  })
  if(!lines.length){const row=node('tr','');const cell=node('td','暂无记录');cell.colSpan=heads.length;row.append(cell);lines.push(row)}
  el('rows').replaceChildren(...lines)
- el('hint').textContent=main?'显示 '+visible.length+' 台 · 每 30 秒采样，未采集的指标显示为 —':logs?'显示 '+visible.length+' 条 · 仅保留本次运行最近 200 条操作记录':'仅显示本次运行最近 200 次状态变化'
+ el('hint').textContent=(assets||main)?'显示 '+visible.length+' 台 · 每 30 秒采样，未采集的指标显示为 —':logs?'显示 '+visible.length+' 条 · 仅保留本次运行最近 200 条操作记录':'仅显示本次运行最近 200 次状态变化'
  el('updated').textContent=data.Running?'正在采样…':data.Rows?'上次全量采样 '+stamp(data.Updated):'等待首次采样'
  el('export').disabled=!visible.length
  el('refresh').disabled=data.Running||saving
@@ -115,14 +122,14 @@ async function load(refresh=false){
   el('error').hidden=true;render()
  }catch(e){
   el('error').textContent=e.message;el('error').hidden=false
-  el('archives').hidden=true;el('scope').textContent='连接异常';el('inspection').hidden=true;el('maintenance').hidden=true;data=null;visible=[];selected.clear();selection();el('rows').replaceChildren();
+  el('board').hidden=true;el('trends').replaceChildren();el('archives').hidden=true;el('scope').textContent='连接异常';el('inspection').hidden=true;el('maintenance').hidden=true;data=null;visible=[];selected.clear();selection();el('rows').replaceChildren();
  el('stats').replaceChildren();el('updated').textContent='';el('export').disabled=true;el('refresh').disabled=false
  }finally{pending=false}
 }
 el('query').oninput=el('group').onchange=render
-for(const v of ['hosts','events','activities'])el(v).onclick=()=>{view=v;mode='';render()}
+for(const v of ['hosts','assets','events','activities'])el(v).onclick=()=>{view=v;mode='';render()}
 el('refresh').onclick=()=>load(true)
-el('export').onclick=()=>download(view,{updated:data.Updated,rows:visible})
+el('export').onclick=()=>download(view,{updated:data.Updated,rows:visible.map(({TerminalID,...row})=>row)})
 function download(kind,value){
  const blob=new Blob([JSON.stringify(value,null,2)],{type:'application/json'})
  const link=node('a','');link.href=URL.createObjectURL(blob);link.download='yzcloud-'+kind+'.json';link.click();setTimeout(()=>URL.revokeObjectURL(link.href),1000)
@@ -272,3 +279,52 @@ function showArchives(main){
 el('archiveExport').onclick=()=>download('archives',data.Archives)
 
 el('terminalClose').onclick=()=>el('terminal').close()
+
+function capacity(n){
+ if(!Number.isSafeInteger(n)||n<0)return '—'
+ return n===0?'0 B':n<1073741824?(n/1048576).toFixed(1)+' MiB':(n/1073741824).toFixed(1)+' GiB'
+}
+function uptime(t){
+ if(!Number.isFinite(t)||t<0)return '—'
+ return Math.floor(t/86400)+' 天 '+Math.floor(t%86400/3600)+' 小时 '+Math.floor(t%3600/60)+' 分'
+}
+function renderBoard(){
+ const kind=el('rank').value
+ const rows=visible.map(r=>{
+  const points=data.History?.[r.Name]||[]
+  const last=points.at(-1)
+  const value=r.Metrics&&last?.At===r.Metrics.sampled_at?last?.[kind]:null
+  return {r,points,value}
+ }).sort((a,b)=>(b.value??-1)-(a.value??-1))
+ const measured=rows.filter(x=>Number.isFinite(x.value))
+ el('coverage').textContent='有效 '+measured.length+' / '+rows.length+' 台 · 最近一小时，最多 120 点'
+ el('historyDownload').disabled=!rows.length
+ el('trends').replaceChildren(...rows.map(({r,points,value})=>{
+  const line=node('div','')
+  const unit=kind==='Load'?'':'%'
+  const current=Number.isFinite(value)?value.toFixed(2)+unit:'—'
+  const alarm=kind!=='Load'&&Number.isFinite(value)&&value>=r.Warn
+  line.append(node('span',r.Name),node('strong',current,alarm?'warning':''))
+  const graph=node('canvas','')
+  graph.width=480;graph.height=60
+  graph.setAttribute('aria-label',r.Name+' '+current+' · '+points.length+' 个样本')
+  const c=graph.getContext('2d')
+  const max=kind==='Load'?Math.max(1,...points.map(p=>p.Load||0)):100
+  const end=Date.parse(data.Updated)||Date.now()
+  c.fillStyle=c.strokeStyle=alarm?'#a7540a':'#16805a'
+  c.lineWidth=2
+  let prev
+  for(const p of points){
+   const t=Date.parse(p.At),v=p[kind]
+   if(!Number.isFinite(v)){prev=null;continue}
+   const x=4+Math.min(1,Math.max(0,1-(end-t)/3600000))*472,y=56-52*v/max
+   if(prev&&t-prev.t<75000){c.beginPath();c.moveTo(prev.x,prev.y);c.lineTo(x,y);c.stroke()}
+   c.fillRect(x-2,y-2,4,4)
+   prev={x,y,t}
+  }
+  line.append(graph)
+  return line
+ }))
+}
+el('rank').onchange=()=>{if(data)renderBoard()}
+el('historyDownload').onclick=()=>download('history',visible.map(r=>({name:r.Name,points:data.History?.[r.Name]||[]})))

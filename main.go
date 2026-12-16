@@ -37,7 +37,21 @@ type host struct {
 	TerminalSSH string `json:"terminal_ssh,omitempty"`
 	IDSOnly     bool   `json:"ids_only,omitempty"`
 }
+type point struct {
+	At                            time.Time
+	CPU, Memory, Disk, Swap, Load *float64
+}
 type metrics struct {
+	Arch        string   `json:"arch,omitempty"`
+	Kernel      string   `json:"kernel,omitempty"`
+	Uptime      *float64 `json:"uptime_seconds,omitempty"`
+	Load        *float64 `json:"load_1,omitempty"`
+	MemoryTotal *uint64  `json:"memory_total,omitempty"`
+	DiskTotal   *uint64  `json:"disk_total,omitempty"`
+	SwapTotal   *uint64  `json:"swap_total,omitempty"`
+	SwapFree    *uint64  `json:"swap_free,omitempty"`
+	Swap        *float64 `json:"-"`
+
 	Hostname string    `json:"hostname"`
 	OS       string    `json:"os"`
 	Cores    int       `json:"cpu_cores"`
@@ -83,6 +97,8 @@ func (d *dashboard) logActivity(name, action, result, id string) {
 }
 
 type snapshot struct {
+	History map[string][]point `json:",omitempty"`
+
 	Archives           []archiveStatus
 	Activities         []activity
 	MaintenanceEnabled bool
@@ -223,6 +239,24 @@ func evaluate(r *result, m metrics) {
 			issues = append(issues, x.label+" 达到阈值")
 		}
 	}
+	if len(m.Arch) > 64 || len(m.Kernel) > 256 || m.Load != nil && *m.Load < 0 || m.Uptime != nil && *m.Uptime < 0 {
+		return
+	}
+	if (m.SwapTotal == nil) != (m.SwapFree == nil) {
+		return
+	}
+	if m.SwapTotal != nil {
+		if *m.SwapFree > *m.SwapTotal || *m.SwapTotal > 1<<53-1 {
+			return
+		}
+		if *m.SwapTotal > 0 {
+			percent := 100 * float64(*m.SwapTotal-*m.SwapFree) / float64(*m.SwapTotal)
+			m.Swap = &percent
+			if percent >= float64(r.Warn) {
+				issues = append(issues, "交换空间 达到阈值")
+			}
+		}
+	}
 	if m.Nginx != nil && !*m.Nginx {
 		issues = append(issues, "Nginx 未运行")
 	}
@@ -331,6 +365,7 @@ func (d *dashboard) collect(names map[string]bool) {
 			receipt.Metrics = nil
 			d.snap.Inspection.Results = append(d.snap.Inspection.Results, receipt)
 		}
+		d.snap.recordSample(r, now)
 		if len(d.snap.Rows) == 0 && (r.State == "ok" || r.State == "ids") {
 			continue
 		}
@@ -487,4 +522,25 @@ func main() {
 	}()
 	srv := http.Server{Handler: d, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second, WriteTimeout: 10 * time.Second, MaxHeaderBytes: 16384}
 	log.Fatal(srv.Serve(ln))
+}
+
+func (s *snapshot) recordSample(r result, now time.Time) {
+	if s.History == nil {
+		s.History = make(map[string][]point)
+	}
+	series := s.History[r.Name]
+	for len(series) > 0 && now.Sub(series[0].At) > time.Hour {
+		series = series[1:]
+	}
+	if m := r.Metrics; m != nil && (len(series) == 0 || m.Sampled.After(series[len(series)-1].At)) {
+		series = append(series, point{m.Sampled, m.CPU, m.RAM, m.Disk, m.Swap, m.Load})
+	}
+	if len(series) > 120 {
+		series = series[len(series)-120:]
+	}
+	if len(series) == 0 {
+		delete(s.History, r.Name)
+	} else {
+		s.History[r.Name] = series
+	}
 }

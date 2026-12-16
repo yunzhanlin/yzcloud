@@ -148,3 +148,35 @@ func TestTerminalScope(t *testing.T) {
 		}
 	}
 }
+
+func TestFleetHistory(t *testing.T) {
+	var s snapshot
+	now := time.Now()
+	yes := true
+	zero := 0.0
+	total, free := uint64(100), uint64(5)
+	m := metrics{CPU: &zero, RAM: &zero, Disk: &zero, CPUOK: &yes, RAMOK: &yes, DiskOK: &yes, SwapTotal: &total, SwapFree: &free}
+	r := result{Name: "a", Warn: 90}
+	evaluate(&r, m)
+	if r.State != "warning" || *r.Metrics.Swap != 95 {
+		t.Fatal(r)
+	}
+	for i := 125; i >= 0; i-- {
+		r.Metrics.Sampled = now.Add(-time.Duration(i) * time.Second)
+		s.recordSample(r, now)
+		s.recordSample(r, now)
+	}
+	if len(s.History["a"]) != 120 || *s.History["a"][0].CPU != 0 {
+		t.Fatal("history limits")
+	}
+	s.recordSample(result{Name: "a"}, now.Add(2*time.Hour))
+	if len(s.History) > 0 {
+		t.Fatal("expired samples retained")
+	}
+	free = 101
+	r = result{State: "invalid"}
+	evaluate(&r, m)
+	if r.Metrics != nil {
+		t.Fatal("invalid swap")
+	}
+}

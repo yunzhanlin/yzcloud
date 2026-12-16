@@ -1,5 +1,5 @@
 <!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>云栈云控</title><link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script></head>
-<body><header><strong>云栈云控</strong><span>多主机监控</span><small>远端只读</small></header>
+<body><header><strong>云栈云控</strong><span>多主机监控</span><small id="scope">正在连接</small></header>
 <main>
 <section class="heading"><h1>主机概览</h1><span id="updated"></span><button id="refresh">刷新采样</button></section>
 <p id="error" role="alert" hidden></p>
@@ -10,6 +10,15 @@
 <label>移至分组 <input id="target" placeholder="保持原分组" maxlength="96"></label>
 <label>告警阈值 <input type="number" min="1" max="100" id="warn" placeholder="原值"> %</label>
 <button id="apply" disabled>保存设置</button><span id="notice" role="status"></span>
+</section>
+<section id="maintenance" hidden aria-label="Nginx 批量维护">
+<strong>Nginx 维护</strong>
+<select id="operation" aria-label="维护操作"><option value="nginx-check">检查配置</option><option value="nginx-reload">重载配置</option></select>
+<button id="preview">预检所选</button><span id="phase" role="status"></span>
+<button id="execute" hidden>确认执行</button><button id="reconcile" hidden>查询原回执</button>
+<button id="exportMaintenance" hidden>导出维护记录</button>
+<p id="issue" role="alert" hidden></p>
+<ul id="receipts"></ul>
 </section>
 <section id="inspection" hidden aria-label="最近巡检">
 <span id="summary" role="status"></span><button id="retry">重试失败项</button><button id="report">导出巡检记录</button>

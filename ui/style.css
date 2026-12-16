@@ -8,3 +8,9 @@ input[type=checkbox]{min-height:0;width:16px;height:16px;vertical-align:middle;a
 #inspection:not([hidden]){display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:10px 14px;background:#fff;border:1px solid #dce3e8;border-top:0}
 #summary{margin-right:auto}#detail{width:100%}#detail summary{cursor:pointer;color:#06724c}
 #results{max-height:190px;overflow:auto;overflow-wrap:anywhere;list-style:none;margin:6px 0;padding:0}#results li{padding:5px 0;border-top:1px solid #ebeff2}
+#maintenance:not([hidden]){display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:10px 14px;background:white;border:1px solid #dce3e8;border-top:0}
+#maintenance strong{font-size:14px;color:inherit}#issue{color:#ae302c;margin:0}
+#receipts{width:100%;padding:0;margin:0;list-style:none;max-height:240px;overflow:auto}
+#receipts li{display:grid;grid-template-columns:minmax(110px,1fr) 200px 180px 340px;padding:8px 0;gap:8px;border-top:1px solid #ebeff2;overflow-wrap:anywhere}
+#receipts code{color:#526778}
+@media(max-width:980px){#receipts li{grid-template-columns:1fr 1fr}#receipts code{grid-column:1/-1}}

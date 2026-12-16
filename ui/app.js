@@ -11,6 +11,7 @@ function selection(){
  el('all').checked=!!size&&size===visible.length
  el('all').indeterminate=!!size&&size<visible.length
  el('all').disabled=!visible.length||saving
+ el('preview').disabled=!size||saving||data?.Maintenance?.State==='处理中'||data?.Maintenance?.State==='待核对'
  el('count').textContent='已选 '+size+' 台'
  el('inspect').disabled=el('apply').disabled=!size||saving||!data||data.Running
 }
@@ -77,6 +78,7 @@ function render(){
  el('export').disabled=!visible.length
  el('refresh').disabled=data.Running||saving
  showInspection()
+ showMaintenance()
 }
 async function load(refresh=false){
  if(saving||pending||!refresh&&document.hidden)return
@@ -98,7 +100,7 @@ async function load(refresh=false){
   el('error').hidden=true;render()
  }catch(e){
   el('error').textContent=e.message;el('error').hidden=false
-  el('inspection').hidden=true;data=null;visible=[];selected.clear();selection();el('rows').replaceChildren();el('stats').replaceChildren();el('updated').textContent='';el('export').disabled=true;el('refresh').disabled=false
+  el('scope').textContent='连接异常';el('inspection').hidden=true;el('maintenance').hidden=true;data=null;visible=[];selected.clear();selection();el('rows').replaceChildren();el('stats').replaceChildren();el('updated').textContent='';el('export').disabled=true;el('refresh').disabled=false
  }finally{pending=false}
 }
 el('query').oninput=el('group').onchange=render
@@ -173,3 +175,44 @@ el('retry').onclick=()=>{
  const names=data.Inspection.Results.filter(failed).map(r=>r.Name)
  if(confirm('重新巡检上一批失败的 '+names.length+' 台主机？'))inspect(names)
 }
+
+function showMaintenance(){
+ el('maintenance').hidden=!data.MaintenanceEnabled||view!=='hosts'
+ const batch=data.Maintenance
+ if(!batch)return
+ const title=batch.Command==='nginx-reload'?'重载配置':'检查配置'
+ const ready=batch.State==='待确认'
+ const expired=ready&&Date.now()>=Date.parse(batch.Deadline)
+ el('phase').textContent=title+' · '+batch.Rows.length+' 台 · '+(expired?'计划已过期':batch.State)+(ready&&!expired?'（截止 '+stamp(batch.Deadline)+'）':'')
+ el('execute').hidden=!ready||expired
+ el('execute').disabled=saving
+ el('reconcile').hidden=batch.State!=='待核对'
+ el('reconcile').disabled=saving
+ el('exportMaintenance').hidden=batch.State==='处理中'
+ el('receipts').replaceChildren(...batch.Rows.map(row=>{
+  const li=node('li','')
+  li.append(node('span',row.Name),node('span',row.State,/失败|无效|待核对|未执行/.test(row.State)?'offline':''),node('code',row.Plan?'计划 '+row.Plan.slice(0,12):'—'),node('code','请求 '+row.ID))
+  return li
+ }))
+}
+async function maintenance(body){
+ if(!data||!data.MaintenanceEnabled||saving)return
+ const issue=el('issue')
+ if(pending){issue.textContent='正在刷新，请稍后重试';issue.hidden=false;return}
+ issue.hidden=true
+ saving=true
+ render()
+ try{
+  const response=await fetch('/api/maintenance',{method:'POST',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(8000)})
+  if(response.status!==202)throw Error([400,409].includes(response.status)?await response.text():'请求未确认，请查看原批次')
+ }catch(e){issue.textContent=e.name==='Error'?e.message:'请求状态未知，请核对原批次';issue.hidden=false}
+ finally{saving=false;await load()}
+}
+el('preview').onclick=()=>maintenance({Action:'plan',Command:el('operation').value,Names:[...selected]})
+el('execute').onclick=()=>{
+ const b=data.Maintenance
+ const what=b.Command==='nginx-reload'?'提交 Nginx 重载信号':'检查 Nginx 配置'
+ if(confirm('按已预检的名单'+what+'？\n'+b.Rows.map(r=>r.Name+' · '+r.Plan.slice(0,12)).join('\n')))maintenance({Action:'execute',ID:b.ID,Confirm:b.Command+' '+b.ID})
+}
+el('reconcile').onclick=()=>maintenance({Action:'query',ID:data.Maintenance.ID})
+el('exportMaintenance').onclick=()=>download('maintenance',data.Maintenance)

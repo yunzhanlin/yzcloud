@@ -64,14 +64,17 @@ type inspection struct {
 	Results          []result
 }
 type snapshot struct {
-	Inspection *inspection
-	Revision   uint64
-	Rows       []result
-	Events     []event
-	Updated    time.Time
-	Running    bool
+	MaintenanceEnabled bool
+	Maintenance        *maintenanceBatch
+	Inspection         *inspection
+	Revision           uint64
+	Rows               []result
+	Events             []event
+	Updated            time.Time
+	Running            bool
 }
 type dashboard struct {
+	grants               string
 	mu                   sync.Mutex
 	pendingFull          bool
 	manualAt             time.Time
@@ -332,9 +335,13 @@ func (d *dashboard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch r.URL.Path {
-	case "/api/status", "/api/refresh", "/api/settings", "/api/inspect":
+	case "/api/status", "/api/refresh", "/api/settings", "/api/inspect", "/api/maintenance":
 		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+d.key)) != 1 {
 			w.WriteHeader(401)
+			return
+		}
+		if r.URL.Path == "/api/maintenance" {
+			d.maintain(w, r)
 			return
 		}
 		if r.URL.Path == "/api/inspect" {
@@ -372,6 +379,7 @@ func (d *dashboard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 func main() {
+	grants := flag.String("grants", "", "独立维护授权文件")
 	config := flag.String("config", "hosts.json", "主机配置")
 	port := flag.Int("port", 17862, "本机端口")
 	flag.Parse()
@@ -387,7 +395,7 @@ func main() {
 	if _, err = rand.Read(key[:]); err != nil {
 		log.Fatal(err)
 	}
-	d := &dashboard{config: *config, hosts: hosts, address: ln.Addr().String(), key: hex.EncodeToString(key[:]), client: client()}
+	d := &dashboard{grants: *grants, snap: snapshot{MaintenanceEnabled: *grants != ""}, config: *config, hosts: hosts, address: ln.Addr().String(), key: hex.EncodeToString(key[:]), client: client()}
 	fmt.Printf("http://%s/#%s\n", d.address, d.key)
 	go func() {
 		for {

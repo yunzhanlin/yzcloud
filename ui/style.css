@@ -5,3 +5,6 @@
 input[type=checkbox]{min-height:0;width:16px;height:16px;vertical-align:middle;accent-color:#08754e;margin:0 6px 0 0}
 #warn{width:85px}#target{width:140px}#notice,#count{color:#506477}
 #apply:disabled{cursor:not-allowed}
+#inspection:not([hidden]){display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:10px 14px;background:#fff;border:1px solid #dce3e8;border-top:0}
+#summary{margin-right:auto}#detail{width:100%}#detail summary{cursor:pointer;color:#06724c}
+#results{max-height:190px;overflow:auto;overflow-wrap:anywhere;list-style:none;margin:6px 0;padding:0}#results li{padding:5px 0;border-top:1px solid #ebeff2}

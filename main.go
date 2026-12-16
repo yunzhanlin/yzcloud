@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -56,15 +57,24 @@ type event struct {
 	At                  time.Time
 	Name, State, Reason string
 }
+type inspection struct {
+	Started          time.Time
+	Finished         *time.Time
+	Total, Completed int
+	Results          []result
+}
 type snapshot struct {
-	Revision uint64
-	Rows     []result
-	Events   []event
-	Updated  time.Time
-	Running  bool
+	Inspection *inspection
+	Revision   uint64
+	Rows       []result
+	Events     []event
+	Updated    time.Time
+	Running    bool
 }
 type dashboard struct {
 	mu                   sync.Mutex
+	pendingFull          bool
+	manualAt             time.Time
 	hosts                []host
 	snap                 snapshot
 	key, address, config string
@@ -189,24 +199,100 @@ func evaluate(r *result, m metrics) {
 }
 func (d *dashboard) refresh() {
 	d.mu.Lock()
-	if d.snap.Running || time.Since(d.snap.Updated) < 5*time.Second {
+	if d.snap.Running {
+		if d.snap.Inspection != nil && d.snap.Inspection.Finished == nil {
+			d.pendingFull = true
+		}
+		d.mu.Unlock()
+		return
+	}
+	if time.Since(d.snap.Updated) < 5*time.Second {
 		d.mu.Unlock()
 		return
 	}
 	d.snap.Running = true
 	d.mu.Unlock()
-	rows := make([]result, len(d.hosts))
+	d.collect(nil)
+}
+
+func (d *dashboard) inspect(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" || r.Header.Get("Origin") != "http://"+d.address || r.Header.Get("Content-Type") != "application/json" {
+		w.WriteHeader(403)
+		return
+	}
+	var req struct {
+		Revision *uint64
+		Names    []string
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32768))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&req) != nil || dec.Decode(new(any)) != io.EOF || len(req.Names) < 1 || len(req.Names) > 64 || req.Revision == nil {
+		http.Error(w, "请选择主机", 400)
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.snap.Running || len(d.snap.Rows) != len(d.hosts) || *req.Revision != d.snap.Revision {
+		http.Error(w, "采样中或配置已更新，请刷新后重试", 409)
+		return
+	}
+	if time.Since(d.manualAt) < 5*time.Second {
+		http.Error(w, "请间隔 5 秒后再巡检", 429)
+		return
+	}
+	names := make(map[string]bool, len(req.Names))
+	for _, name := range req.Names {
+		if names[name] || !slices.ContainsFunc(d.hosts, func(h host) bool { return h.Name == name }) {
+			http.Error(w, "主机不存在或重复", 400)
+			return
+		}
+		names[name] = true
+	}
+	d.manualAt = time.Now()
+	d.snap.Running = true
+	d.snap.Inspection = &inspection{Started: d.manualAt, Total: len(names)}
+	go d.collect(names)
+	w.WriteHeader(http.StatusAccepted)
+}
+
+func (d *dashboard) collect(names map[string]bool) {
+	d.mu.Lock()
+	rows := slices.Clone(d.snap.Rows)
+	if names == nil {
+		rows = make([]result, len(d.hosts))
+	}
+	d.mu.Unlock()
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 8)
 	for i, h := range d.hosts {
+		if names != nil && !names[h.Name] {
+			continue
+		}
 		wg.Add(1)
-		go func() { defer wg.Done(); sem <- struct{}{}; defer func() { <-sem }(); rows[i] = poll(d.client, h) }()
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			rows[i] = poll(d.client, h)
+			if names != nil {
+				d.mu.Lock()
+				d.snap.Inspection.Completed++
+				d.mu.Unlock()
+			}
+		}()
 	}
 	wg.Wait()
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	now := time.Now()
 	for i, r := range rows {
+		if names != nil {
+			if !names[r.Name] {
+				continue
+			}
+			receipt := r
+			receipt.Metrics = nil
+			d.snap.Inspection.Results = append(d.snap.Inspection.Results, receipt)
+		}
 		if len(d.snap.Rows) == 0 && r.State == "ok" {
 			continue
 		}
@@ -215,10 +301,21 @@ func (d *dashboard) refresh() {
 		}
 		d.record(r)
 	}
-	d.snap.Updated = now
-	d.snap.Running = false
+	if names == nil {
+		d.snap.Updated = now
+	} else {
+		d.snap.Inspection.Finished = &now
+	}
 	d.snap.Rows = rows
+	again := d.pendingFull
+	d.pendingFull = false
+	d.snap.Running = again
+	d.mu.Unlock()
+	if again {
+		d.collect(nil)
+	}
 }
+
 func (d *dashboard) record(r result) {
 	d.snap.Events = append(d.snap.Events, event{time.Now(), r.Name, r.State, r.Reason})
 	if len(d.snap.Events) > 200 {
@@ -235,9 +332,13 @@ func (d *dashboard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch r.URL.Path {
-	case "/api/status", "/api/refresh", "/api/settings":
+	case "/api/status", "/api/refresh", "/api/settings", "/api/inspect":
 		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+d.key)) != 1 {
 			w.WriteHeader(401)
+			return
+		}
+		if r.URL.Path == "/api/inspect" {
+			d.inspect(w, r)
 			return
 		}
 		if r.URL.Path == "/api/settings" {

@@ -12,7 +12,7 @@ function selection(){
  el('all').indeterminate=!!size&&size<visible.length
  el('all').disabled=!visible.length||saving
  el('count').textContent='已选 '+size+' 台'
- el('apply').disabled=!size||saving||!data||data.Running
+ el('inspect').disabled=el('apply').disabled=!size||saving||!data||data.Running
 }
 const states={ok:'正常',warning:'告警',denied:'授权失效',offline:'连接失败',invalid:'采样异常'}
 const stamp=t=>new Date(t).toLocaleString('zh-CN',{hour12:false})
@@ -73,9 +73,10 @@ function render(){
  if(!lines.length){const row=node('tr','');const cell=node('td','暂无记录');cell.colSpan=heads.length;row.append(cell);lines.push(row)}
  el('rows').replaceChildren(...lines)
  el('hint').textContent=main?'显示 '+visible.length+' 台 · 每 30 秒采样，未采集的指标显示为 —':'仅显示本次运行最近 200 次状态变化'
- el('updated').textContent=data.Running?'正在采样…':data.Rows?'最近采样 '+stamp(data.Updated):'等待首次采样'
+ el('updated').textContent=data.Running?'正在采样…':data.Rows?'上次全量采样 '+stamp(data.Updated):'等待首次采样'
  el('export').disabled=!visible.length
- el('refresh').disabled=data.Running
+ el('refresh').disabled=data.Running||saving
+ showInspection()
 }
 async function load(refresh=false){
  if(saving||pending||!refresh&&document.hidden)return
@@ -97,15 +98,16 @@ async function load(refresh=false){
   el('error').hidden=true;render()
  }catch(e){
   el('error').textContent=e.message;el('error').hidden=false
-  data=null;visible=[];selected.clear();selection();el('rows').replaceChildren();el('stats').replaceChildren();el('updated').textContent='';el('export').disabled=true;el('refresh').disabled=false
+  el('inspection').hidden=true;data=null;visible=[];selected.clear();selection();el('rows').replaceChildren();el('stats').replaceChildren();el('updated').textContent='';el('export').disabled=true;el('refresh').disabled=false
  }finally{pending=false}
 }
 el('query').oninput=el('group').onchange=render
 for(const v of ['hosts','events'])el(v).onclick=()=>{view=v;mode='';render()}
 el('refresh').onclick=()=>load(true)
-el('export').onclick=()=>{
- const blob=new Blob([JSON.stringify({updated:data.Updated,rows:visible},null,2)],{type:'application/json'})
- const link=node('a','');link.href=URL.createObjectURL(blob);link.download='yzcloud-'+view+'.json';link.click();setTimeout(()=>URL.revokeObjectURL(link.href),1000)
+el('export').onclick=()=>download(view,{updated:data.Updated,rows:visible})
+function download(kind,value){
+ const blob=new Blob([JSON.stringify(value,null,2)],{type:'application/json'})
+ const link=node('a','');link.href=URL.createObjectURL(blob);link.download='yzcloud-'+kind+'.json';link.click();setTimeout(()=>URL.revokeObjectURL(link.href),1000)
 }
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)load()})
 load();setInterval(()=>{if(Date.now()-lastResponse>=2500)load()},3000)
@@ -133,4 +135,41 @@ el('apply').onclick=async()=>{
   notice.textContent='已保存 '+body.Names.length+' 台'
  }catch(e){notice.textContent=e.name==='Error'?e.message:'请求异常，请核对设置'}
  finally{saving=false;await load()}
+}
+
+const failed=r=>r.State!=='ok'&&r.State!=='warning'
+function showInspection(){
+ const task=data.Inspection
+ el('inspection').hidden=!task||view!=='hosts'
+ if(!task)return
+ const rows=task.Results||[]
+ const errors=rows.filter(failed)
+ const alerts=rows.filter(r=>r.State==='warning')
+ el('summary').textContent=task.Finished
+  ? '最近巡检 '+stamp(task.Finished)+' · '+task.Total+' 台，正常 '+(rows.length-errors.length-alerts.length)+'，告警 '+alerts.length+'，失败 '+errors.length
+  : '正在巡检 '+task.Completed+' / '+task.Total
+ el('retry').disabled=data.Running||saving||!errors.length
+ el('report').disabled=!task.Finished
+ el('detail').hidden=!task.Finished
+ el('results').replaceChildren(...rows.map(r=>node('li',[r.Name,states[r.State],r.Reason===states[r.State]?'':r.Reason].filter(Boolean).join(' · '),r.State)))
+}
+async function inspect(names){
+ if(!data||data.Running||saving||!names.length)return
+ if(pending){el('notice').textContent='正在读取状态，请稍后重试';return}
+ saving=true
+ render()
+ const notice=el('notice')
+ notice.textContent='正在提交'
+ try{
+  const response=await fetch('/api/inspect',{method:'POST',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:JSON.stringify({Revision:data.Revision,Names:names}),signal:AbortSignal.timeout(8000)})
+  if(response.status!==202)throw Error([400,409,429].includes(response.status)?await response.text():'巡检提交失败')
+  notice.textContent=''
+ }catch(e){notice.textContent=e.name==='Error'?e.message:'请求异常，请核对巡检记录'}
+ finally{saving=false;await load()}
+}
+el('inspect').onclick=()=>inspect([...selected])
+el('report').onclick=()=>download('inspection',data.Inspection)
+el('retry').onclick=()=>{
+ const names=data.Inspection.Results.filter(failed).map(r=>r.Name)
+ if(confirm('重新巡检上一批失败的 '+names.length+' 台主机？'))inspect(names)
 }

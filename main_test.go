@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -56,5 +57,64 @@ func TestProbe(t *testing.T) {
 		if r.State != want || (r.Metrics != nil) != (want == "warning") {
 			t.Fatal(p, r.State)
 		}
+	}
+}
+
+func TestSelectedInspection(t *testing.T) {
+	calls := make(chan string, 10)
+	gate := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls <- r.URL.Path
+		<-gate
+		w.WriteHeader(401)
+	}))
+	defer srv.Close()
+	var once sync.Once
+	release := func() { once.Do(func() { close(gate) }) }
+	defer release()
+	old := time.Now().Add(-time.Minute)
+	d := &dashboard{client: client(), key: "session", address: "127.0.0.1:42", hosts: []host{{Name: "a", URL: srv.URL + "/a"}, {Name: "b", URL: srv.URL + "/b"}}, snap: snapshot{Updated: old, Rows: []result{{Name: "a", State: "ok"}, {Name: "b", State: "ok"}}}}
+	check := func(payload string, want int) {
+		r := httptest.NewRequest("POST", "http://"+d.address+"/api/inspect", strings.NewReader(payload))
+		r.Header.Set("Authorization", "Bearer session")
+		r.Header.Set("Origin", "http://"+d.address)
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		d.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Fatal(w.Code, w.Body.String())
+		}
+	}
+	for _, v := range []string{`{"Names":["x"],"Revision":0}`, `{"Names":["a","a"],"Revision":0}`, `{"Names":["a"]}`, `{"Names":["a"],"Revision":0,"url":"https://example.org"}`} {
+		check(v, 400)
+	}
+	check(`{"Names":["a"],"Revision":1}`, 409)
+	const one = `{"Names":["b"],"Revision":0}`
+	check(one, 202)
+	select {
+	case path := <-calls:
+		if path != "/b/api/platform/agent" {
+			t.Fatal(path)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no call")
+	}
+	check(one, 409)
+	release()
+	for i := 0; i < 200; i++ {
+		d.mu.Lock()
+		done := !d.snap.Running
+		d.mu.Unlock()
+		if done {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	check(one, 429)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	s := d.snap
+	if s.Running || !s.Updated.Equal(old) || s.Rows[0].State != "ok" || s.Rows[1].State != "denied" || len(calls) != 0 || len(s.Events) != 1 || s.Inspection.Completed != 1 || len(s.Inspection.Results) != 1 || s.Inspection.Finished == nil {
+		t.Fatal("unexpected selection or receipt")
 	}
 }

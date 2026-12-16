@@ -35,6 +35,9 @@ type archiveMessage struct {
 }
 
 var aliasPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}$`)
+var noReceipt = errors.New("未收到完整回执")
+var wrongReceipt = errors.New("回执摘要不一致")
+var sourceError = errors.New("来源归档不完整或摘要不一致")
 var badArchive = errors.New("归档参数或校验无效")
 
 func loadArchives(path string, hosts []host) ([]archiveRoute, []archiveStatus, error) {
@@ -117,8 +120,12 @@ func archivePeer(root string, input io.Reader, out io.Writer) error {
 			return badArchive
 		}
 		return readArchive(path+suffix, m, out)
-	case "verify":
-		if readArchive(path+".backup", m, io.Discard) != nil {
+	case "verify", "verify-restored":
+		suffix := ".backup"
+		if m.Action == "verify-restored" {
+			suffix = ".restored"
+		}
+		if readArchive(path+suffix, m, io.Discard) != nil {
 			return badArchive
 		}
 	case "store", "restore":
@@ -166,6 +173,8 @@ func moveArchive(ctx context.Context, r archiveRoute, action string, cmd func(co
 		src, dst, read, write = dst, src, "fetch", "restore"
 	case "verify":
 		write = "verify"
+	case "verify-restored":
+		dst, write = src, "verify-restored"
 	case "backup":
 	default:
 		return badArchive
@@ -179,18 +188,29 @@ func moveArchive(ctx context.Context, r archiveRoute, action string, cmd func(co
 	sink := cmd(cctx, dst)
 	var stream io.Reader = strings.NewReader(header(write))
 	var source *exec.Cmd
-	if action != "verify" {
+	var pipe io.ReadCloser
+	var body *io.LimitedReader
+	digest := sha256.New()
+	if action == "backup" || action == "restore" {
 		source = cmd(cctx, src)
 		source.Stdin = strings.NewReader(header(read))
-		pipe, e := source.StdoutPipe()
+		var e error
+		pipe, e = source.StdoutPipe()
 		if e != nil {
 			return e
 		}
 		if e = source.Start(); e != nil {
 			return e
 		}
-		defer func() { cancel(); pipe.Close(); source.Wait() }()
-		stream = io.MultiReader(stream, io.LimitReader(pipe, r.Size+1))
+		defer func() {
+			if source.ProcessState == nil {
+				cancel()
+				pipe.Close()
+				source.Wait()
+			}
+		}()
+		body = &io.LimitedReader{R: pipe, N: r.Size + 1}
+		stream = io.MultiReader(stream, io.TeeReader(body, digest))
 	}
 	sink.Stdin = stream
 	reply, e := sink.StdoutPipe()
@@ -201,13 +221,37 @@ func moveArchive(ctx context.Context, r archiveRoute, action string, cmd func(co
 		return e
 	}
 	b, e := io.ReadAll(io.LimitReader(reply, 66))
-	if e != nil || string(b) != r.SHA256+"\n" {
+	if e != nil || len(b) != 65 || b[64] != '\n' {
 		cancel()
+		if pipe != nil {
+			pipe.Close()
+		}
 		reply.Close()
 		sink.Wait()
-		return badArchive
+		return noReceipt
 	}
-	return sink.Wait()
+	if string(b[:64]) != r.SHA256 {
+		cancel()
+		if pipe != nil {
+			pipe.Close()
+		}
+		reply.Close()
+		sink.Wait()
+		return wrongReceipt
+	}
+	// A matching header alone cannot attest to a completed transfer.
+	if e = sink.Wait(); e != nil {
+		return noReceipt
+	}
+	if body != nil {
+		if body.N != 1 || fmt.Sprintf("%x", digest.Sum(nil)) != r.SHA256 {
+			return sourceError
+		}
+		if e = source.Wait(); e != nil {
+			return noReceipt
+		}
+	}
+	return nil
 }
 
 func (d *dashboard) archive(w http.ResponseWriter, r *http.Request) {
@@ -221,7 +265,7 @@ func (d *dashboard) archive(w http.ResponseWriter, r *http.Request) {
 	}
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024))
 	dec.DisallowUnknownFields()
-	if dec.Decode(&in) != nil || dec.Decode(new(any)) != io.EOF || in.Index < 0 || in.Index >= len(d.routes) || !slices.Contains([]string{"backup", "verify", "restore"}, in.Action) {
+	if dec.Decode(&in) != nil || dec.Decode(new(any)) != io.EOF || in.Index < 0 || in.Index >= len(d.routes) || !slices.Contains([]string{"backup", "verify", "restore", "verify-restored"}, in.Action) {
 		w.WriteHeader(400)
 		return
 	}
@@ -241,11 +285,20 @@ func (d *dashboard) archive(w http.ResponseWriter, r *http.Request) {
 		d.mu.Lock()
 		defer d.mu.Unlock()
 		row.Running = false
-		row.State = map[string]string{"backup": "副本摘要已核验", "verify": "摘要一致", "restore": "已恢复至独立文件"}[in.Action]
+		row.State = map[string]string{"backup": "副本摘要已核验", "verify": "摘要一致", "restore": "已恢复至独立文件", "verify-restored": "恢复文件摘要一致"}[in.Action]
 		if e != nil {
-			row.State = "未确认，请核对连接、文件及摘要"
+			switch {
+			case ctx.Err() != nil:
+				row.State = "操作超时，结果未确认"
+			case errors.Is(e, wrongReceipt), errors.Is(e, sourceError):
+				row.State = e.Error() + "，结果未确认"
+			case errors.Is(e, noReceipt):
+				row.State = "回执缺失，结果未确认"
+			default:
+				row.State = "连接或启动失败，结果未确认"
+			}
 		}
-		d.logActivity(route.From, map[string]string{"backup": "备份至 ", "verify": "核验副本 ", "restore": "从节点恢复 "}[in.Action]+route.To, row.State, row.Request)
+		d.logActivity(route.From, map[string]string{"backup": "备份至 ", "verify": "核验副本 ", "restore": "从节点恢复 ", "verify-restored": "核验恢复文件，备份节点 "}[in.Action]+route.To, row.State, row.Request)
 	}()
 	w.WriteHeader(202)
 }

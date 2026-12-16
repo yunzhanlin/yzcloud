@@ -46,12 +46,19 @@ func TestArchiveRoundTrip(t *testing.T) {
 	run("backup", true)
 	run("backup", false)
 	run("verify", true)
+	run("verify-restored", false)
 	run("restore", true)
+	run("verify-restored", true)
 	run("restore", false)
 	restored, e := os.ReadFile(filepath.Join(a, r.SHA256+".restored"))
 	if e != nil || !bytes.Equal(data, restored) {
 		t.Fatal("restored data")
 	}
+	if e = os.WriteFile(filepath.Join(a, r.SHA256+".restored"), bytes.Repeat([]byte("x"), len(data)), 0600); e != nil {
+		t.Fatal(e)
+	}
+	run("verify-restored", false)
+	run("verify", true)
 	if e = os.WriteFile(filepath.Join(b, r.SHA256+".backup"), []byte("bad"), 0600); e != nil {
 		t.Fatal(e)
 	}
@@ -113,6 +120,31 @@ func TestArchiveScope(t *testing.T) {
 		d.ServeHTTP(w, req)
 		if w.Code != want {
 			t.Fatal(i, w.Code)
+		}
+	}
+}
+
+func TestArchiveMissingReply(t *testing.T) {
+	ctx := context.Background()
+	r := archiveRoute{SourceSSH: "src", TargetSSH: "dst", Size: 4, SHA256: sum([]byte("data"))}
+	for _, tc := range []struct {
+		payload, reply string
+		want           error
+	}{
+		{"data", "", noReceipt},
+		{"data", sum([]byte("test")), wrongReceipt},
+		{"dat", r.SHA256, sourceError},
+		{"dAta", r.SHA256, sourceError},
+		{"data", r.SHA256, nil},
+	} {
+		run := func(ctx context.Context, alias string) *exec.Cmd {
+			if alias == "src" {
+				return exec.CommandContext(ctx, "sh", "-c", `cat >/dev/null; printf %s "$1"`, "src", tc.payload)
+			}
+			return exec.CommandContext(ctx, "sh", "-c", `cat >/dev/null; printf '%s\n' "$1"`, "dst", tc.reply)
+		}
+		if e := moveArchive(ctx, r, "backup", run); e != tc.want {
+			t.Fatalf("got %v want %v", e, tc.want)
 		}
 	}
 }

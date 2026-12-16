@@ -250,11 +250,11 @@ function showArchives(main){
   const tr=node('tr',''),ops=node('td','')
   const hash=node('td',r.SHA256.slice(0,16)+'…')
   hash.title=r.SHA256
-  for(const [action,label] of [['backup','备份'],['verify','核验'],['restore','恢复副本']]){
+  for(const [action,label] of [['backup','备份'],['verify','核验'],['restore','恢复副本'],['verify-restored','核验恢复文件']]){
    const button=node('button',label)
    button.disabled=busy
    button.onclick=async()=>{
-    const path=action==='restore'?r.To+' → '+r.From:r.From+' → '+r.To
+    const path=action==='verify-restored'?r.From:action==='verify'?r.To:action==='restore'?r.To+' → '+r.From:r.From+' → '+r.To
     if(!confirm(label+' '+path+'？\nSHA-256 '+r.SHA256+'\n'+r.Size+' 字节'))return
     const notice=el('archiveNotice')
     try{

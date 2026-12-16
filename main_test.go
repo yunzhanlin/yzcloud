@@ -129,3 +129,22 @@ func TestActivityLimit(t *testing.T) {
 		t.Fatal("incorrect activity retention")
 	}
 }
+
+func TestTerminalScope(t *testing.T) {
+	h := host{Name: "one", URL: "https://one.invalid", TerminalSSH: "site-alpha"}
+	id := terminalID(h)
+	c, e := terminalCommand([]host{h}, id)
+	if e != nil || c.Args[len(c.Args)-1] != "site-alpha" || c.Args[len(c.Args)-2] != "--" {
+		t.Fatal("invalid terminal destination")
+	}
+	h.URL = "https://two.invalid"
+	if _, e = terminalCommand([]host{h}, id); e == nil {
+		t.Fatal("stale entry")
+	}
+	for _, bad := range []string{"", "-oForwardAgent=yes", "one two", "site\nother"} {
+		h.TerminalSSH = bad
+		if _, e = terminalCommand([]host{h}, terminalID(h)); e == nil {
+			t.Fatal("unsafe alias")
+		}
+	}
+}

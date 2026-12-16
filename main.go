@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"regexp"
 	"slices"
 	"strings"
@@ -28,11 +29,13 @@ import (
 var ui embed.FS
 
 type host struct {
-	Name  string `json:"name"`
-	Group string `json:"group"`
-	URL   string `json:"url"`
-	Token string `json:"token"`
-	Warn  int    `json:"warn"`
+	Name        string `json:"name"`
+	Group       string `json:"group"`
+	URL         string `json:"url"`
+	Token       string `json:"token"`
+	Warn        int    `json:"warn"`
+	TerminalSSH string `json:"terminal_ssh,omitempty"`
+	IDSOnly     bool   `json:"ids_only,omitempty"`
 }
 type metrics struct {
 	Hostname string    `json:"hostname"`
@@ -48,6 +51,7 @@ type metrics struct {
 	Sampled  time.Time `json:"sampled_at"`
 }
 type result struct {
+	TerminalID                 string `json:",omitempty"`
 	Name, Group, State, Reason string
 	Warn                       int
 	Latency                    int64
@@ -79,6 +83,7 @@ func (d *dashboard) logActivity(name, action, result, id string) {
 }
 
 type snapshot struct {
+	Archives           []archiveStatus
 	Activities         []activity
 	MaintenanceEnabled bool
 	IDSEnabled         bool
@@ -92,6 +97,7 @@ type snapshot struct {
 	Running            bool
 }
 type dashboard struct {
+	routes               []archiveRoute
 	grants, idsGrants    string
 	mu                   sync.Mutex
 	pendingFull          bool
@@ -132,7 +138,10 @@ func readHosts(path string) ([]host, error) {
 			h.Warn = 90
 		}
 		u, e := url.Parse(h.URL)
-		if h.Name == "" || len(h.Name) > 96 || len(h.Group) > 96 || seen[h.Name] || h.Warn < 1 || h.Warn > 100 || !validKey.MatchString(h.Token) || e != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" || len(h.URL) > 2048 || strings.ContainsAny(h.URL+h.Name+h.Group, "\r\n\x00#") || !(u.Scheme == "https" || u.Scheme == "http" && net.ParseIP(u.Hostname()).IsLoopback()) {
+		if h.TerminalSSH != "" && !aliasPattern.MatchString(h.TerminalSSH) {
+			return nil, fmt.Errorf("第 %d 台主机终端别名无效", i+1)
+		}
+		if h.Name == "" || len(h.Name) > 96 || len(h.Group) > 96 || seen[h.Name] || h.Warn < 1 || h.Warn > 100 || (h.IDSOnly && h.Token != "" || !h.IDSOnly && !validKey.MatchString(h.Token)) || e != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" || len(h.URL) > 2048 || strings.ContainsAny(h.URL+h.Name+h.Group, "\r\n\x00#") || !(u.Scheme == "https" || u.Scheme == "http" && net.ParseIP(u.Hostname()).IsLoopback()) {
 			return nil, fmt.Errorf("第 %d 台主机无效，检查名称、地址、阈值和只读令牌", i+1)
 		}
 		seen[h.Name] = true
@@ -147,6 +156,13 @@ func fresh(t, now time.Time) bool {
 }
 func poll(c *http.Client, h host) result {
 	r := result{Name: h.Name, Group: h.Group, Warn: h.Warn, State: "offline", Reason: "连接失败"}
+	if h.TerminalSSH != "" {
+		r.TerminalID = terminalID(h)
+	}
+	if h.IDSOnly {
+		r.State, r.Reason = "ids", "未配置资源监控"
+		return r
+	}
 	req, err := http.NewRequest("GET", strings.TrimRight(h.URL, "/")+"/api/platform/agent?metrics=swap", nil)
 	if err != nil {
 		return r
@@ -263,8 +279,8 @@ func (d *dashboard) inspect(w http.ResponseWriter, r *http.Request) {
 	}
 	names := make(map[string]bool, len(req.Names))
 	for _, name := range req.Names {
-		if names[name] || !slices.ContainsFunc(d.hosts, func(h host) bool { return h.Name == name }) {
-			http.Error(w, "主机不存在或重复", 400)
+		if names[name] || !slices.ContainsFunc(d.hosts, func(h host) bool { return h.Name == name && !h.IDSOnly }) {
+			http.Error(w, "主机不存在、重复或仅接入 IDS", 400)
 			return
 		}
 		names[name] = true
@@ -315,7 +331,7 @@ func (d *dashboard) collect(names map[string]bool) {
 			receipt.Metrics = nil
 			d.snap.Inspection.Results = append(d.snap.Inspection.Results, receipt)
 		}
-		if len(d.snap.Rows) == 0 && r.State == "ok" {
+		if len(d.snap.Rows) == 0 && (r.State == "ok" || r.State == "ids") {
 			continue
 		}
 		if i < len(d.snap.Rows) && d.snap.Rows[i].State == r.State && d.snap.Rows[i].Reason == r.Reason {
@@ -354,9 +370,13 @@ func (d *dashboard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch r.URL.Path {
-	case "/api/status", "/api/refresh", "/api/settings", "/api/inspect", "/api/maintenance":
+	case "/api/status", "/api/refresh", "/api/settings", "/api/inspect", "/api/maintenance", "/api/archive":
 		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+d.key)) != 1 {
 			w.WriteHeader(401)
+			return
+		}
+		if r.URL.Path == "/api/archive" {
+			d.archive(w, r)
 			return
 		}
 		if r.URL.Path == "/api/maintenance" {
@@ -397,15 +417,51 @@ func (d *dashboard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 	}
 }
+func terminalID(h host) string {
+	return sum([]byte(h.Name + "\x00" + h.URL + "\x00" + h.TerminalSSH))[:24]
+}
+func terminalCommand(hosts []host, id string) (*exec.Cmd, error) {
+	for _, h := range hosts {
+		if h.TerminalSSH != "" && aliasPattern.MatchString(h.TerminalSSH) && terminalID(h) == id {
+			c := exec.Command("ssh", "-t", "-oStrictHostKeyChecking=yes", "-oControlPath=none", "-oForwardAgent=no", "-oClearAllForwardings=yes", "-oForwardX11=no", "-oPermitLocalCommand=no", "-oRemoteCommand=none", "--", h.TerminalSSH)
+			c.Stdin, c.Stdout, c.Stderr = os.Stdin, os.Stdout, os.Stderr
+			return c, nil
+		}
+	}
+	return nil, errors.New("终端入口未授权或主机信息已变化")
+}
 func main() {
+	terminal := flag.String("terminal-id", "", "在当前终端连接指定主机")
+	routes := flag.String("archives", "", "互备任务文件")
+	peer := flag.Bool("archive-stdio", false, "仅处理一次 SSH 互备请求")
 	idsGrants := flag.String("ids-grants", "", "IDS 单次规则检查授权文件")
 	grants := flag.String("grants", "", "独立维护授权文件")
 	config := flag.String("config", "hosts.json", "主机配置")
 	port := flag.Int("port", 17862, "本机端口")
 	flag.Parse()
+	if *peer {
+		home, e := os.UserHomeDir()
+		if e != nil || os.Geteuid() == 0 || archivePeer(home+"/.yzcloud-archives", os.Stdin, os.Stdout) != nil {
+			os.Exit(1)
+		}
+		return
+	}
 	hosts, err := readHosts(*config)
 	if err != nil {
 		log.Fatal(err)
+	}
+	if *terminal != "" {
+		if st, e := os.Stdin.Stat(); e != nil || st.Mode()&os.ModeCharDevice == 0 || flag.NArg() != 0 {
+			log.Fatal("需要在本机交互终端运行")
+		}
+		c, e := terminalCommand(hosts, *terminal)
+		if e != nil {
+			log.Fatal(e)
+		}
+		if e = c.Run(); e != nil {
+			log.Fatal("终端连接结束，请核对 SSH 状态")
+		}
+		return
 	}
 	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", *port))
 	if err != nil {
@@ -416,6 +472,12 @@ func main() {
 		log.Fatal(err)
 	}
 	d := &dashboard{grants: *grants, idsGrants: *idsGrants, snap: snapshot{MaintenanceEnabled: *grants != "" || *idsGrants != "", IDSEnabled: *idsGrants != "", NginxEnabled: *grants != ""}, config: *config, hosts: hosts, address: ln.Addr().String(), key: hex.EncodeToString(key[:]), client: client()}
+	if *routes != "" {
+		d.routes, d.snap.Archives, err = loadArchives(*routes, hosts)
+		if err != nil {
+			log.Fatal(err)
+		}
+	}
 	fmt.Printf("http://%s/#%s\n", d.address, d.key)
 	go func() {
 		for {

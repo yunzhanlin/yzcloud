@@ -12,7 +12,7 @@ import (
 
 func TestBatch(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "hosts.json")
-	h := []host{{"one", "G", "http://127.0.0.1:1", strings.Repeat("a", 64), 90}, {"two", "G", "http://127.0.0.1:2", strings.Repeat("b", 64), 90}}
+	h := []host{{"one", "G", "http://127.0.0.1:1", strings.Repeat("a", 64), 90, "", false}, {"two", "G", "http://127.0.0.1:2", strings.Repeat("b", 64), 90, "", false}}
 	write := func() {
 		raw, _ := json.Marshal(h)
 		if e := os.WriteFile(file, raw, 0600); e != nil {

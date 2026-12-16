@@ -14,3 +14,8 @@ input[type=checkbox]{min-height:0;width:16px;height:16px;vertical-align:middle;a
 #receipts li{display:grid;grid-template-columns:minmax(110px,1fr) 200px 180px 340px;padding:8px 0;gap:8px;border-top:1px solid #ebeff2;overflow-wrap:anywhere}
 #receipts code{color:#526778}
 @media(max-width:980px){#receipts li{grid-template-columns:1fr 1fr}#receipts code{grid-column:1/-1}}
+#archives{margin:12px 0;padding:12px;background:var(--surface,#fff);font-variant-numeric:tabular-nums}
+#archives summary{cursor:pointer;font-weight:600}
+#archives button{margin-right:6px}
+#terminal{max-width:min(510px,94vw);border:1px solid #cfd8df;border-radius:6px;color:inherit}
+#terminalCommand{display:block;width:100%;margin:10px 0;font-family:monospace}

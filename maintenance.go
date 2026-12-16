@@ -43,6 +43,7 @@ type operation struct {
 	Expires               int64
 	peer                  host
 	ids                   syncReceipt
+	Checked               int64  `json:",omitempty"`
 	Sequence              uint64 `json:",omitempty"`
 	expected              nativeRequest
 }
@@ -186,7 +187,7 @@ func (d *dashboard) maintain(w http.ResponseWriter, r *http.Request) {
 		for _, name := range in.Names {
 			idx := slices.IndexFunc(d.hosts, func(h host) bool { return h.Name == name })
 			j := slices.IndexFunc(grants, func(h host) bool { return h.Name == name })
-			if idx < 0 || j < 0 || d.hosts[idx].URL != grants[j].URL || d.hosts[idx].Token == grants[j].Token || seen[strings.TrimRight(grants[j].URL, "/")] || in.Command == "ids-sync" && seen[grants[j].Token] {
+			if idx < 0 || j < 0 || grants[j].IDSOnly || d.hosts[idx].IDSOnly && in.Command != "ids-sync" || d.hosts[idx].URL != grants[j].URL || d.hosts[idx].Token == grants[j].Token || seen[strings.TrimRight(grants[j].URL, "/")] || in.Command == "ids-sync" && seen[grants[j].Token] {
 				http.Error(w, "主机重复、地址不符或缺少独立维护授权", 409)
 				return
 			}
@@ -243,6 +244,10 @@ func (d *dashboard) processMaintenance(b maintenanceBatch, action string) {
 		if action == "query" && o.State != "待核对" {
 			continue
 		}
+		if action == "query" && o.Expires > 0 && time.Now().Unix() >= o.Expires {
+			o.State = "授权已过期，结果未知"
+			continue
+		}
 		if b.Rolling && action == "execute" {
 			if stopped || time.Now().After(b.Deadline) {
 				o.State = "批次已停止，未执行"
@@ -290,6 +295,9 @@ func (d *dashboard) processMaintenance(b maintenanceBatch, action string) {
 		}
 	} else {
 		for _, o := range b.Rows {
+			if o.State == "授权已过期，结果未知" {
+				b.State = "存在未知结果"
+			}
 			if o.State == "待核对" {
 				b.State = "待核对"
 				break

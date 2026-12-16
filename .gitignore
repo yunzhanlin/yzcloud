@@ -13,3 +13,6 @@
 !/package-linux-amd64.sh
 !/ids.go
 !/ids_test.go
+
+!/archive.go
+!/archive_test.go

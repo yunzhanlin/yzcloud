@@ -25,6 +25,7 @@ func (o *operation) idsPreview(c *http.Client) bool {
 	o.Expires = r.Expires
 	o.ids = r
 	o.Sequence = r.Sequence
+	o.Checked = r.Checked
 	return true
 }
 func (o *operation) idsRun(c *http.Client, query bool) {
@@ -53,6 +54,7 @@ func (o *operation) idsRun(c *http.Client, query bool) {
 		if r.Checked > 0 && r.Sequence > 0 {
 			o.State = "已验签并缓存"
 			o.Sequence = r.Sequence
+			o.Checked = r.Checked
 		}
 	case "failed":
 		o.State = "规则检查失败"

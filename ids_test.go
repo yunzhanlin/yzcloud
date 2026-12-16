@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -69,5 +70,32 @@ func TestRollingReloadStopsBeforeNextHost(t *testing.T) {
 	d.processMaintenance(b, "execute")
 	if d.snap.Maintenance.Rows[1].State != "批次已停止，未执行" {
 		t.Fatal("continued after failed recheck")
+	}
+}
+
+func TestIDSOnlyAndExpiredReceipt(t *testing.T) {
+	path := t.TempDir() + "/hosts.json"
+	h := host{Name: "IDS", URL: "https://example.invalid", IDSOnly: true}
+	for _, valid := range []bool{true, false} {
+		if !valid {
+			h.Token = strings.Repeat("a", 64)
+		}
+		raw, _ := json.Marshal([]host{h})
+		if err := os.WriteFile(path, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := readHosts(path)
+		if (err == nil) != valid {
+			t.Fatalf("valid=%v err=%v", valid, err)
+		}
+		if valid && poll(nil, rows[0]).State != "ids" {
+			t.Fatal("unexpected polling")
+		}
+	}
+	b := maintenanceBatch{Command: "ids-sync", State: "待核对", Rows: []operation{{ID: identifier(), State: "待核对", Expires: time.Now().Unix() - 1}}}
+	d := dashboard{snap: snapshot{Maintenance: &b}}
+	d.processMaintenance(b, "query")
+	if d.snap.Maintenance.State != "存在未知结果" || d.snap.Maintenance.Rows[0].ID != b.Rows[0].ID {
+		t.Fatal("lost expired receipt")
 	}
 }

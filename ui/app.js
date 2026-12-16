@@ -8,14 +8,16 @@ const selected=new Set()
 let saving=false
 function selection(){
  const size=selected.size
+ const idsOnly=visible.some(r=>selected.has(r.Name)&&r.State==='ids')
  el('all').checked=!!size&&size===visible.length
  el('all').indeterminate=!!size&&size<visible.length
  el('all').disabled=!visible.length||saving
- el('preview').disabled=!size||saving||data?.Maintenance?.State==='处理中'||data?.Maintenance?.State==='待核对'
+ el('preview').disabled=(idsOnly&&el('operation').value!=='ids-sync')||!size||saving||data?.Maintenance?.State==='处理中'||data?.Maintenance?.State==='待核对'
  el('count').textContent='已选 '+size+' 台'
- el('inspect').disabled=el('apply').disabled=!size||saving||!data||data.Running
+ el('apply').disabled=!size||saving||!data||data.Running
+ el('inspect').disabled=idsOnly||el('apply').disabled
 }
-const states={ok:'正常',warning:'告警',denied:'授权失效',offline:'连接失败',invalid:'采样异常'}
+const states={ids:'仅 IDS',ok:'正常',warning:'告警',denied:'授权失效',offline:'连接失败',invalid:'采样异常'}
 const stamp=t=>new Date(t).toLocaleString('zh-CN',{hour12:false})
 const percent=v=>Number.isFinite(v)?v.toFixed(1)+'%':'—'
 function node(tag,text,cls){
@@ -31,12 +33,13 @@ function render(){
  const q=el('query').value.trim().toLowerCase()
  const match=r=>(!group||r.Group===group)&&[r.Name,r.Group,r.Metrics?.hostname].some(v=>v?.toLowerCase().includes(q))
  const filtered=rows.filter(match)
- const active=r=>!mode||(mode==='bad'?!['ok','warning'].includes(r.State):r.State===mode)
+ const active=r=>!mode||(mode==='bad'?!['ok','warning','ids'].includes(r.State):r.State===mode)
  const kinds=[['','全部'],['ok','正常'],['warning','资源告警'],['bad','连接或采样异常']]
+ if(rows.some(r=>r.State==='ids'))kinds.push(['ids','仅 IDS'])
  el('stats').replaceChildren(...kinds.map(([k,title])=>{
   const n=node('button',title)
   n.setAttribute('aria-pressed',mode===k)
-  const total=filtered.filter(r=>!k||(k==='bad'?!['ok','warning'].includes(r.State):r.State===k)).length
+  const total=filtered.filter(r=>!k||(k==='bad'?!['ok','warning','ids'].includes(r.State):r.State===k)).length
   n.append(node('b',total,k==='bad'&&total?'offline':total?k:''))
   n.onclick=()=>{mode=k;view='hosts';render()}
   return n
@@ -57,7 +60,7 @@ function render(){
   const m=r.Metrics, tr=node('tr','')
   if(logs){
    const result=states[r.Result]||r.Result
-   const cls=states[r.Result]?r.Result:/失败|无效|未执行/.test(result)?'offline':result==='待核对'?'warning':''
+   const cls=states[r.Result]?r.Result:/失败|未知|无效|未执行/.test(result)?'offline':result==='待核对'?'warning':''
    tr.append(node('td',stamp(r.At)),node('td',r.Name),node('td',r.Action),node('td',result,cls),node('td',r.RequestID||'—'))
    return tr
   }
@@ -70,11 +73,16 @@ function render(){
   box.onchange=()=>{if(box.checked)selected.add(r.Name);else selected.delete(r.Name);selection()}
   title.prepend(box)
   title.append(node('small',[r.Group,m?.hostname].filter(Boolean).join(' · ')))
+  if(r.TerminalID&&/^[0-9a-f]{24}$/.test(r.TerminalID)){
+   const open=node('button','终端')
+   open.onclick=()=>{el('terminalName').textContent=r.Name;el('terminalCommand').value='yzcloud -terminal-id '+r.TerminalID;el('terminal').showModal();el('terminalCommand').select()}
+   title.append(open)
+  }
   if(r.Reason)state.append(node('small',r.Reason))
   tr.append(title,state)
   for(const v of [m?.cpu_percent,m?.memory_percent,m?.disk_percent])tr.append(node('td',percent(v),v>=r.Warn?'warning':''))
-  tr.append(node('td',r.Warn+'%'),node('td',m?.nginx_active==null?'—':m.nginx_active?'运行中':'已停止'),
-   node('td',r.State==='offline'?'—':r.Latency+' ms'),node('td',m?stamp(m.sampled_at):'—'))
+  tr.append(node('td',r.State==='ids'?'—':r.Warn+'%'),node('td',m?.nginx_active==null?'—':m.nginx_active?'运行中':'已停止'),
+   node('td',['offline','ids'].includes(r.State)?'—':r.Latency+' ms'),node('td',m?stamp(m.sampled_at):'—'))
   return tr
  })
  if(!lines.length){const row=node('tr','');const cell=node('td','暂无记录');cell.colSpan=heads.length;row.append(cell);lines.push(row)}
@@ -85,6 +93,7 @@ function render(){
  el('refresh').disabled=data.Running||saving
  showInspection()
  showMaintenance()
+ showArchives(main)
 }
 async function load(refresh=false){
  if(saving||pending||!refresh&&document.hidden)return
@@ -106,7 +115,8 @@ async function load(refresh=false){
   el('error').hidden=true;render()
  }catch(e){
   el('error').textContent=e.message;el('error').hidden=false
-  el('scope').textContent='连接异常';el('inspection').hidden=true;el('maintenance').hidden=true;data=null;visible=[];selected.clear();selection();el('rows').replaceChildren();el('stats').replaceChildren();el('updated').textContent='';el('export').disabled=true;el('refresh').disabled=false
+  el('archives').hidden=true;el('scope').textContent='连接异常';el('inspection').hidden=true;el('maintenance').hidden=true;data=null;visible=[];selected.clear();selection();el('rows').replaceChildren();
+ el('stats').replaceChildren();el('updated').textContent='';el('export').disabled=true;el('refresh').disabled=false
  }finally{pending=false}
 }
 el('query').oninput=el('group').onchange=render
@@ -192,9 +202,11 @@ function showMaintenance(){
  const batch=data.Maintenance
  if(!batch)return
  const title=batch.Command==='ids-sync'?'IDS 规则同步':batch.Command==='nginx-reload'?(batch.Rolling?'逐台重载':'并发重载'):'检查配置'
+ const verified=batch.Rows.filter(r=>r.State==='已验签并缓存')
+ const mismatch=new Set(verified.map(r=>r.Sequence)).size>1
  const ready=batch.State==='待确认'
  const expired=ready&&Date.now()>=Date.parse(batch.Deadline)
- el('phase').textContent=title+' · '+batch.Rows.length+' 台 · '+(expired?'计划已过期':batch.State)+(ready&&!expired?'（截止 '+stamp(batch.Deadline)+'）':'')
+ el('phase').textContent=title+' · '+batch.Rows.length+' 台 · '+(expired?'计划已过期':batch.State)+(verified.length?' · 已验签 '+verified.length+' 台':'')+(mismatch?' · 规则期号不一致':'')+(ready&&!expired?'（截止 '+stamp(batch.Deadline)+'）':'')
  el('execute').hidden=!ready||expired
  el('execute').disabled=saving
  el('reconcile').hidden=batch.State!=='待核对'
@@ -203,7 +215,7 @@ function showMaintenance(){
  el('exportMaintenance').hidden=batch.State==='处理中'
  el('receipts').replaceChildren(...batch.Rows.map(row=>{
   const li=node('li','')
-  li.append(node('span',row.Name+(row.Sequence?' · 第 '+row.Sequence+' 期':'')),node('span',row.State,/失败|无效|待核对|未执行/.test(row.State)?'offline':''),node('code',row.Plan?'计划 '+row.Plan.slice(0,12):'—'),node('code','请求 '+row.ID))
+  li.append(node('span',row.Name+(row.Sequence?' · 第 '+row.Sequence+' 期':'')+(row.Checked?' · '+stamp(row.Checked*1000):'')),node('span',row.State,/失败|未知|无效|待核对|未执行/.test(row.State)?'offline':''),node('code',row.Plan?'计划 '+row.Plan.slice(0,12):'—'),node('code','请求 '+row.ID))
   return li
  }))
 }
@@ -220,7 +232,7 @@ async function maintenance(body){
  }catch(e){issue.textContent=e.name==='Error'?e.message:'请求状态未知，请核对原批次';issue.hidden=false}
  finally{saving=false;await load()}
 }
-el('operation').onchange=()=>{el('rollingLabel').hidden=el('operation').value!=='nginx-reload'}
+el('operation').onchange=()=>{el('rollingLabel').hidden=el('operation').value!=='nginx-reload';selection()}
 el('preview').onclick=()=>maintenance({Action:'plan',Command:el('operation').value,Rolling:el('operation').value==='nginx-reload'&&el('rolling').checked,Names:[...selected]})
 el('execute').onclick=()=>{
  const b=data.Maintenance
@@ -229,3 +241,34 @@ el('execute').onclick=()=>{
 }
 el('reconcile').onclick=()=>maintenance({Action:'query',ID:data.Maintenance.ID})
 el('exportMaintenance').onclick=()=>download('maintenance',data.Maintenance)
+
+function showArchives(main){
+ const rows=data.Archives||[]
+ el('archives').hidden=!main||!rows.length
+ const busy=rows.some(r=>r.Running)
+ el('copies').replaceChildren(...rows.map((r,i)=>{
+  const tr=node('tr',''),ops=node('td','')
+  const hash=node('td',r.SHA256.slice(0,16)+'…')
+  hash.title=r.SHA256
+  for(const [action,label] of [['backup','备份'],['verify','核验'],['restore','恢复副本']]){
+   const button=node('button',label)
+   button.disabled=busy
+   button.onclick=async()=>{
+    const path=action==='restore'?r.To+' → '+r.From:r.From+' → '+r.To
+    if(!confirm(label+' '+path+'？\nSHA-256 '+r.SHA256+'\n'+r.Size+' 字节'))return
+    const notice=el('archiveNotice')
+    try{
+     const response=await fetch('/api/archive',{method:'POST',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:JSON.stringify({Index:i,Action:action,Confirm:action+' '+r.SHA256+' '+r.Request})})
+     notice.textContent=response.status===202?'':'任务状态已变化，请核对记录'
+    }catch{notice.textContent='请求结果未确认，请核对记录'}
+    await load()
+   }
+   ops.append(button)
+  }
+  tr.append(node('td',r.From+' → '+r.To),node('td',r.Size.toLocaleString()+' B'),hash,node('td',r.State,r.State.includes('未确认')?'warning':''),ops)
+  return tr
+ }))
+}
+el('archiveExport').onclick=()=>download('archives',data.Archives)
+
+el('terminalClose').onclick=()=>el('terminal').close()

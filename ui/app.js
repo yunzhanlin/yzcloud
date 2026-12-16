@@ -41,20 +41,26 @@ function render(){
   n.onclick=()=>{mode=k;view='hosts';render()}
   return n
  }))
- const main=view==='hosts'
- for(const v of ['hosts','events'])el(v).setAttribute('aria-pressed',v===view)
- const heads=main?['主机 / 分组','状态','CPU','内存','磁盘','告警阈值','Nginx','响应时间','采样时间']:['变更时间','主机','状态','说明']
+ const main=view==='hosts', logs=view==='activities'
+ for(const v of ['hosts','events','activities'])el(v).setAttribute('aria-pressed',v===view)
+ const heads=main?['主机 / 分组','状态','CPU','内存','磁盘','告警阈值','Nginx','响应时间','采样时间']:logs?['操作时间','主机','操作','结果','请求编号']:['变更时间','主机','状态','说明']
  const header=document.createElement('tr')
  header.append(...heads.map(x=>node('th',x)))
  el('columns').replaceChildren(header)
  const names=new Set(filtered.map(r=>r.Name))
- visible=main?filtered.filter(active):(data.Events||[]).filter(r=>names.has(r.Name)).reverse()
+ visible=main?filtered.filter(active):((logs?data.Activities:data.Events)||[]).filter(r=>names.has(r.Name)).reverse()
  el('batch').hidden=!main
  const shown=new Set(visible.map(r=>r.Name))
  for(const name of selected)if(!main||!shown.has(name))selected.delete(name)
  selection()
  const lines=visible.map(r=>{
   const m=r.Metrics, tr=node('tr','')
+  if(logs){
+   const result=states[r.Result]||r.Result
+   const cls=states[r.Result]?r.Result:/失败|无效|未执行/.test(result)?'offline':result==='待核对'?'warning':''
+   tr.append(node('td',stamp(r.At)),node('td',r.Name),node('td',r.Action),node('td',result,cls),node('td',r.RequestID||'—'))
+   return tr
+  }
   const state=node('td',states[r.State],r.State)
   if(!main){tr.append(node('td',stamp(r.At)),node('td',r.Name),state,node('td',r.Reason||'恢复正常'));return tr}
   const title=node('td',r.Name)
@@ -73,7 +79,7 @@ function render(){
  })
  if(!lines.length){const row=node('tr','');const cell=node('td','暂无记录');cell.colSpan=heads.length;row.append(cell);lines.push(row)}
  el('rows').replaceChildren(...lines)
- el('hint').textContent=main?'显示 '+visible.length+' 台 · 每 30 秒采样，未采集的指标显示为 —':'仅显示本次运行最近 200 次状态变化'
+ el('hint').textContent=main?'显示 '+visible.length+' 台 · 每 30 秒采样，未采集的指标显示为 —':logs?'显示 '+visible.length+' 条 · 仅保留本次运行最近 200 条操作记录':'仅显示本次运行最近 200 次状态变化'
  el('updated').textContent=data.Running?'正在采样…':data.Rows?'上次全量采样 '+stamp(data.Updated):'等待首次采样'
  el('export').disabled=!visible.length
  el('refresh').disabled=data.Running||saving
@@ -104,7 +110,7 @@ async function load(refresh=false){
  }finally{pending=false}
 }
 el('query').oninput=el('group').onchange=render
-for(const v of ['hosts','events'])el(v).onclick=()=>{view=v;mode='';render()}
+for(const v of ['hosts','events','activities'])el(v).onclick=()=>{view=v;mode='';render()}
 el('refresh').onclick=()=>load(true)
 el('export').onclick=()=>download(view,{updated:data.Updated,rows:visible})
 function download(kind,value){

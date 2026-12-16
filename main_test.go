@@ -118,3 +118,14 @@ func TestSelectedInspection(t *testing.T) {
 		t.Fatal("unexpected selection or receipt")
 	}
 }
+
+func TestActivityLimit(t *testing.T) {
+	d := new(dashboard)
+	d.logActivity("old", "手动巡检", "ok", "")
+	for range 200 {
+		d.logActivity("new", "手动巡检", "warning", "")
+	}
+	if len(d.snap.Activities) != 200 || d.snap.Activities[0].Name != "new" || len(d.snap.Events) != 0 {
+		t.Fatal("incorrect activity retention")
+	}
+}

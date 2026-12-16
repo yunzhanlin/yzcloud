@@ -115,6 +115,16 @@ func TestMaintenanceBatch(t *testing.T) {
 	if b.Rows[0].State != "配置有效" || posts.Load() != 1 || queries.Load() != 1 {
 		t.Fatal("original receipt not used")
 	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	rows := d.snap.Activities
+	if len(rows) != 7 || rows[0].Result != "授权或计划无效" || rows[4].RequestID != b.Rows[0].ID || rows[5].Result != "待核对" || rows[6].Result != "配置有效" || rows[5].RequestID != rows[6].RequestID || rows[6].RequestID != b.Rows[0].ID {
+		t.Fatal("receipt correlation")
+	}
+	raw, _ = json.Marshal(rows)
+	if strings.Contains(string(raw), token) || strings.Contains(string(raw), server.URL) {
+		t.Fatal("activity disclosure")
+	}
 }
 
 var expiryTest = time.Now().Unix() + 1800

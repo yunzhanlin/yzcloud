@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -58,6 +59,12 @@ func (d *dashboard) save(b batch) (int, string) {
 	}
 	if err := d.persist(next); err != nil {
 		return 409, "配置已变化、被占用或不可写，请检查文件并重启云控"
+	}
+	for i, h := range next {
+		prev := d.hosts[i]
+		if prev.Group != h.Group || prev.Warn != h.Warn {
+			d.logActivity(h.Name, "批量设置", fmt.Sprintf("分组 %q → %q，阈值 %d%% → %d%%", prev.Group, h.Group, prev.Warn, h.Warn), "")
+		}
 	}
 	d.hosts = next
 	d.snap.Revision++

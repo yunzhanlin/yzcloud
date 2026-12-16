@@ -63,7 +63,23 @@ type inspection struct {
 	Total, Completed int
 	Results          []result
 }
+type activity struct {
+	At                   time.Time
+	Name, Action, Result string
+	RequestID            string `json:",omitempty"`
+}
+
+// Caller holds d.mu. Keep only display fields, never host or grant objects.
+func (d *dashboard) logActivity(name, action, result, id string) {
+	rows := append(d.snap.Activities, activity{time.Now(), name, action, result, id})
+	if len(rows) > 200 {
+		rows = rows[len(rows)-200:]
+	}
+	d.snap.Activities = rows
+}
+
 type snapshot struct {
+	Activities         []activity
 	MaintenanceEnabled bool
 	Maintenance        *maintenanceBatch
 	Inspection         *inspection
@@ -292,6 +308,7 @@ func (d *dashboard) collect(names map[string]bool) {
 			if !names[r.Name] {
 				continue
 			}
+			d.logActivity(r.Name, "手动巡检", r.State, "")
 			receipt := r
 			receipt.Metrics = nil
 			d.snap.Inspection.Results = append(d.snap.Inspection.Results, receipt)

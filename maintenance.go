@@ -274,6 +274,14 @@ func (d *dashboard) processMaintenance(b maintenanceBatch, action string) {
 		}
 	}
 	d.mu.Lock()
+	phase := map[string]string{"plan": "预检", "execute": "执行", "query": "核对"}[action]
+	command := map[string]string{"nginx-check": "检查配置", "nginx-reload": "重载配置"}[b.Command]
+	for i, o := range b.Rows {
+		if action == "query" && d.snap.Maintenance.Rows[i].State != "待核对" {
+			continue
+		}
+		d.logActivity(o.Name, phase+" · Nginx "+command, o.State, o.ID)
+	}
 	d.snap.Maintenance = &b
 	d.mu.Unlock()
 }

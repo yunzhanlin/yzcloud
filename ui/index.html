@@ -1,6 +1,7 @@
 <!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>云栈云控</title><link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script></head>
-<body><header><strong>云栈云控</strong><span>多主机监控</span><small id="scope">正在连接</small></header>
+<body><header><strong>云栈云控</strong><span>多主机监控</span><small id="scope">正在连接</small><button id="logout" hidden>退出成员会话</button></header>
 <main>
+<section id="signin" hidden><div class="board-controls"><input id="loginName" placeholder="成员名称" autocomplete="username"><input id="loginKey" type="password" placeholder="账户密钥" autocomplete="current-password"><button id="login">成员登录</button></div><p id="loginResult" role="status"></p></section>
 <section class="heading"><h1>主机概览</h1><span id="updated"></span><button id="refresh">刷新采样</button></section>
 <p id="error" role="alert" hidden></p>
 <section id="stats" aria-label="主机状态筛选"></section>
@@ -9,17 +10,17 @@
 <div class="board-controls"><label>资源排名 <select id="rank"><option value="CPU">CPU</option><option value="Memory">内存</option><option value="Disk">磁盘</option><option value="Swap">交换空间</option><option value="Load">一分钟负载</option></select></label><span id="coverage"></span><button id="historyDownload">导出趋势</button></div>
 <div id="trends"></div></details>
 <details id="book" hidden><summary>密码托管</summary>
-<p>仅保存托管副本，不修改远端账户。浏览器无法读取已保存的密码。</p>
+<p>保存只更新本地副本。仅已授权的账户可单独执行远端本人改密。浏览器无法读取已保存的密码。</p>
 <div class="board-controls"><select id="bookHost" aria-label="托管主机"></select>
 <input id="bookUser" placeholder="账户名" autocomplete="off"><input id="bookSecret" type="password" placeholder="新密码" autocomplete="new-password">
 <button id="bookSave">保存托管密码</button><button id="bookRefresh">刷新密码簿</button></div>
 <p role="status" id="bookNotice"></p><div id="bookRows"></div></details>
 <details id="members" hidden><summary>成员授权</summary>
-<p>勾选主机后签发临时访问链接。只读成员可查看所选资产和趋势，巡检成员还可刷新所选主机。退出云控后所有链接失效。</p>
+<p>勾选主机后签发临时访问链接。只读成员可查看所选资产和趋势，巡检成员还可刷新所选主机。临时链接在云控退出后失效。</p>
 <div class="board-controls"><input id="memberName" placeholder="成员名称" maxlength="40"><select id="memberRole" aria-label="成员角色"><option value="viewer">只读</option><option value="operator">巡检</option></select>
-<label>有效期 <input type="number" id="minutes" min="1" max="1440" value="60"> 分钟</label><button id="issueMember">签发所选主机授权</button></div>
+<label>有效期 <input type="number" id="minutes" min="1" max="1440" value="60"> 分钟</label><button id="issueMember">签发所选主机授权</button><button id="createAccount" hidden>创建长期账户</button></div>
 <p id="memberResult" role="status"></p><div id="memberRows"></div></details>
-<dialog id="issued"><strong>临时访问链接</strong><p>仅显示一次。持有链接的人可访问所选主机，请通过安全渠道交付。</p><input id="memberLink" readonly aria-label="临时访问链接"><button id="closeLink">关闭</button></dialog>
+<dialog id="issued"><strong id="issuedTitle">临时访问链接</strong><p id="issuedNote">仅显示一次，请通过安全渠道交付。</p><input id="memberLink" readonly aria-label="临时访问链接"><button id="closeLink">关闭</button></dialog>
 <section id="batch">
 <label><input type="checkbox" id="all"> 全选当前列表</label><span id="count"></span><button id="inspect" disabled>巡检所选</button>
 <label>移至分组 <input id="target" placeholder="保持原分组" maxlength="96"></label>
@@ -46,5 +47,5 @@
 </section>
 <div class="scroll"><table><thead id="columns"></thead><tbody id="rows"></tbody></table></div>
 <footer id="hint"></footer><dialog id="terminal" aria-label="连接终端"><strong id="terminalName"></strong>
-<p>在云控机的终端运行，使用本机 SSH 身份。自定义配置请在命令末尾加 -config 和配置文件路径。</p>
+<p>在云控机的终端运行，使用本机 SSH 身份。自定义配置请在命令末尾加 -config 和配置文件路径。可选 -record 新文件名，需提供 -audit 和 -key-file。录像包含屏幕回显。</p>
 <input id="terminalCommand" aria-label="终端连接命令" readonly><button id="terminalClose">关闭</button></dialog></main></body></html>

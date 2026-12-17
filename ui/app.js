@@ -108,6 +108,7 @@ async function load(refresh=false){
  pending=true
  try{
   const res=await fetch(refresh?'/api/refresh':'/api/status',{method:refresh?'POST':'GET',headers:{Authorization:'Bearer '+key},signal:AbortSignal.timeout(8000)})
+  el('signin').hidden=res.status!==401
   if(!res.ok)throw Error(res.status===401?'访问凭据无效，请使用当前启动地址':'读取失败')
   data=await res.json()
   if(!data.Rows||Date.now()-Date.parse(data.Updated)>120000){
@@ -123,7 +124,7 @@ async function load(refresh=false){
   el('error').hidden=true;render()
  }catch(e){
   el('error').textContent=e.message;el('error').hidden=false
-  el('book').hidden=true;el('bookSecret').value='';el('bookRows').replaceChildren();el('members').hidden=true;el('memberRows').replaceChildren();el('board').hidden=true;el('trends').replaceChildren();el('archives').hidden=true;el('scope').textContent='连接异常';el('inspection').hidden=true;el('maintenance').hidden=true;data=null;visible=[];selected.clear();selection();el('rows').replaceChildren();
+  el('logout').hidden=true;el('book').hidden=true;el('bookSecret').value='';el('bookRows').replaceChildren();el('members').hidden=true;el('memberRows').replaceChildren();el('board').hidden=true;el('trends').replaceChildren();el('archives').hidden=true;el('scope').textContent='连接异常';el('inspection').hidden=true;el('maintenance').hidden=true;data=null;visible=[];selected.clear();selection();el('rows').replaceChildren();
  el('stats').replaceChildren();el('updated').textContent='';el('export').disabled=true;el('refresh').disabled=false
  }finally{pending=false}
 }
@@ -332,6 +333,7 @@ el('historyDownload').onclick=()=>download('history',visible.map(r=>({name:r.Nam
 
 function renderMembers(main){
  const restricted=!!data.Role
+ el('logout').hidden=!restricted
  el('book').hidden=!main||!data.Passwords||restricted
  el('members').hidden=!main||restricted
  el('activities').hidden=el('refresh').hidden=restricted
@@ -342,11 +344,23 @@ function renderMembers(main){
   return
  }
  el('scope').textContent+=data.Encrypted?' · 凭据已加密':' · 文件配置'
+ el('createAccount').hidden=!data.AccountsEnabled
  el('memberRows').replaceChildren(...(data.Members||[]).map(m=>{
   const line=node('div','', 'board-controls')
   const revoke=node('button','撤销')
   revoke.onclick=()=>{if(confirm('撤销 '+m.Name+' 的访问授权？'))memberChange({Action:'revoke',ID:m.ID})}
-  line.append(node('strong',m.Name),node('span',m.Role==='viewer'?'只读':'巡检'),node('span',m.Hosts.join('、')),node('span',stamp(m.Expires*1000)+' 到期'),revoke)
+  line.append(node('strong',m.Name),node('span',m.Role==='viewer'?'只读':'巡检'),node('span',m.Hosts.join('、')),node('span',m.Persistent?'长期账户':stamp(m.Expires*1000)+' 到期'),revoke)
+  if(m.Persistent){
+   const reset=node('button','重置密钥')
+   reset.onclick=()=>{if(confirm('重置 '+m.Name+' 的密钥并注销当前会话？'))memberChange({Action:'reset',ID:m.ID})}
+   const scope=node('button','修改授权')
+   scope.onclick=()=>{
+    const Hosts=[...selected],Role=el('memberRole').value
+    if(!Hosts.length){el('memberResult').textContent='请勾选新的主机范围';return}
+    if(confirm('将 '+m.Name+' 的授权改为'+(Role==='viewer'?'只读':'巡检')+'，重置密钥并仅允许以下主机？\n'+Hosts.join('\n')))memberChange({Action:'scope',ID:m.ID,Hosts,Role})
+   }
+   line.append(reset,scope)
+  }
   return line
  }))
 }
@@ -357,19 +371,41 @@ async function memberChange(body){
  try{
   const res=await fetch('/api/access',{method:'POST',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:JSON.stringify(body)})
   if(!res.ok){msg.textContent='请核对成员名称、授权范围和有效期';return}
-  if(body.Action==='issue'){
-   el('memberLink').value=location.origin+'/#'+(await res.json()).key
+  if(body.Action!=='revoke'){
+   const temp=body.Action==='issue'
+   el('issuedTitle').textContent=temp?'临时访问链接':'账户密钥'
+   el('issuedNote').textContent=temp?'链接仅显示一次，请通过安全渠道交付。':'密钥仅显示一次。使用名称和密钥登录，有效期一小时，再次登录将注销上次会话。'
+   el('memberLink').value=(temp?location.origin+'/#':'')+(await res.json()).key
    el('issued').showModal()
    el('memberLink').select()
   }
-  msg.textContent=body.Action==='issue'?'授权已签发':'访问权限已撤销'
+  msg.textContent=body.Action!=='revoke'?'授权已签发':'访问权限已撤销'
  }catch{msg.textContent='请求结果未确认，请核对成员列表'}
  finally{saving=false;await load()}
 }
-el('issueMember').onclick=()=>{
+el('logout').onclick=async()=>{
+ try{
+  const r=await fetch('/api/logout',{method:'POST',headers:{Authorization:'Bearer '+key}})
+  if(!r.ok&&r.status!==401)throw Error()
+  sessionStorage.removeItem('session')
+  location.reload()
+ }catch{el('error').hidden=false;el('error').textContent='退出未确认，请重试'}
+}
+el('login').onclick=async()=>{
+ const secret=el('loginKey').value.trim()
+ el('loginKey').value=''
+ try{
+  const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({Name:el('loginName').value,Secret:secret})})
+  if(!r.ok){el('loginResult').textContent='成员名称或密钥无效';return}
+  sessionStorage.setItem('session',(await r.json()).key)
+  location.reload()
+ }catch{el('loginResult').textContent='登录失败'}
+}
+el('issueMember').onclick=el('createAccount').onclick=e=>{
+ const persistent=e.currentTarget.id==='createAccount'
  const names=[...selected]
  if(!names.length){el('memberResult').textContent='请先选择主机';return}
- if(confirm('向 '+el('memberName').value+' 授权以下主机？\n'+names.join('\n')))memberChange({Action:'issue',Name:el('memberName').value,Role:el('memberRole').value,Minutes:Number(el('minutes').value),Hosts:names})
+ if(confirm((persistent?'长期授权给 ':'向 ')+el('memberName').value+' 授权以下主机？\n'+names.join('\n')))memberChange({Action:persistent?'create':'issue',Name:el('memberName').value,Role:el('memberRole').value,Minutes:persistent?60:Number(el('minutes').value),Hosts:names})
 }
 el('issued').onclose=()=>{el('memberLink').value=''}
 el('closeLink').onclick=()=>el('issued').close()
@@ -381,6 +417,7 @@ async function changeBook(body){
  const msg=el('bookNotice')
  try{
   const res=await fetch('/api/passwords',{method:body?'POST':'GET',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined})
+  if(res.status===502)throw Error('改密结果待核对，请刷新密码簿。请勿重复改密')
   if(!res.ok)throw Error(res.status===409?'记录已变化，请刷新':'无法读写密码簿，请核对输入和文件权限')
   book=await res.json()
   el('bookRows').replaceChildren(...book.items.map(item=>{
@@ -388,6 +425,27 @@ async function changeBook(body){
    const remove=node('button','删除')
    remove.onclick=()=>{if(confirm('删除 '+item.Host+' 的 '+item.Account+' 托管副本？'))changeBook({Action:'remove',Host:item.Host,Account:item.Account,Revision:book.revision})}
    line.append(node('strong',item.Host),node('span',item.Account),node('span',stamp(item.Changed*1000)),remove)
+   if(item.CanRotate){
+    const rotate=node('button','远端本人改密')
+    rotate.onclick=()=>{
+     const Password=el('bookSecret').value
+     if(el('bookHost').value!==item.Host||el('bookUser').value!==item.Account||new TextEncoder().encode(Password).length<16){msg.textContent='请在上方填写相同主机、账户和至少 16 字节的新密码';return}
+     if(confirm('更改 '+item.Host+' 上 '+item.Account+' 的系统密码并更新托管副本？')){
+      el('bookSecret').value=''
+      changeBook({Action:'self',Host:item.Host,Account:item.Account,Password,Revision:book.revision})
+     }
+    }
+    line.append(rotate)
+   }
+   if(item.Pending){
+    remove.remove()
+    line.append(node('strong','改密待核对'))
+    for(const [Action,label] of [['keep','保留原密码'],['accept','确认新密码']]){
+     const resolve=node('button',label)
+     resolve.onclick=()=>{if(confirm('已独立核对远端登录结果？'+label+'只更新本地副本。'))changeBook({Action,Host:item.Host,Account:item.Account,Revision:book.revision})}
+     line.append(resolve)
+    }
+   }
    return line
   }))
   msg.textContent='已托管 '+book.items.length+' 个账户'

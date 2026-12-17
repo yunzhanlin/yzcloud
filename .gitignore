@@ -21,3 +21,8 @@
 !/access_test.go
 !/bastion.go
 !/passwords.go
+
+!/accounts.go
+!/recording.go
+!/persistent_test.go
+!/rotation.go

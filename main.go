@@ -100,11 +100,12 @@ func (d *dashboard) logActivity(name, action, result, id string) {
 }
 
 type snapshot struct {
-	Passwords     bool
-	Role, Account string
-	Members       []member
-	Encrypted     bool
-	History       map[string][]point `json:",omitempty"`
+	Passwords       bool
+	Role, Account   string
+	AccountsEnabled bool
+	Members         []member
+	Encrypted       bool
+	History         map[string][]point `json:",omitempty"`
 
 	Archives           []archiveStatus
 	Activities         []activity
@@ -120,8 +121,12 @@ type snapshot struct {
 	Running            bool
 }
 type dashboard struct {
+	rotation             string
 	passwords            string
 	vaultKey             []byte
+	accounts             map[string]account
+	accountPath          string
+	accountLock          *os.File
 	users                map[string]member
 	routes               []archiveRoute
 	grants, idsGrants    string
@@ -446,6 +451,10 @@ func (d *dashboard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch r.URL.Path {
+	case "/api/logout":
+		d.memberRequest(w, r)
+	case "/api/login":
+		d.login(w, r)
 	case "/api/passwords", "/api/access", "/api/status", "/api/refresh", "/api/settings", "/api/inspect", "/api/maintenance", "/api/archive":
 		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+d.key)) != 1 {
 			d.memberRequest(w, r)
@@ -487,12 +496,16 @@ func (d *dashboard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		d.mu.Lock()
 		out := d.snap
+		out.AccountsEnabled = d.accounts != nil
+		for _, a := range d.accounts {
+			out.Members = append(out.Members, a.Member)
+		}
 		out.Passwords = d.passwords != ""
 		out.Encrypted = len(d.vaultKey) > 0
 		for k, m := range d.users {
 			if m.Expires <= time.Now().Unix() {
 				delete(d.users, k)
-			} else {
+			} else if !m.Persistent {
 				out.Members = append(out.Members, m)
 			}
 		}
@@ -537,6 +550,11 @@ func main() {
 	keyFile := flag.String("key-file", "", "独立的 32 字节托管密钥文件")
 	input := flag.String("in", "", "托管输入文件")
 	output := flag.String("out", "", "托管输出文件，不覆盖已有文件")
+	record := flag.String("record", "", "新建加密终端输出录像")
+	play := flag.String("replay", "", "回放加密终端输出")
+	realtime := flag.Bool("realtime", false, "按原始时间间隔回放")
+	rotation := flag.String("rotate-self", "", "授权本人改密，格式为终端编号:普通用户名")
+	accounts := flag.String("accounts", "", "加密成员账户文件")
 	audit := flag.String("audit", "", "本机会话审计文件")
 	minutes := flag.Int("session-minutes", 60, "终端会话时长上限")
 	terminal := flag.String("terminal-id", "", "在当前终端连接指定主机")
@@ -562,6 +580,12 @@ func main() {
 		}
 		defer clear(vaultKey)
 	}
+	if *play != "" {
+		if replay(*play, vaultKey, os.Stdout, *realtime) != nil {
+			log.Fatal("录像校验失败")
+		}
+		return
+	}
 	if *peer {
 		home, e := os.UserHomeDir()
 		if e != nil || os.Geteuid() == 0 || archivePeer(home+"/.yzcloud-archives", os.Stdin, os.Stdout) != nil {
@@ -577,7 +601,7 @@ func main() {
 		if st, e := os.Stdin.Stat(); e != nil || st.Mode()&os.ModeCharDevice == 0 || flag.NArg() != 0 {
 			log.Fatal("需要在本机交互终端运行")
 		}
-		if e := runTerminal(hosts, *terminal, *audit, *minutes); e != nil {
+		if e := runTerminal(hosts, *terminal, *audit, *minutes, *record, vaultKey); e != nil {
 			log.Fatal(e)
 		}
 		return
@@ -590,11 +614,16 @@ func main() {
 	if _, err = rand.Read(key[:]); err != nil {
 		log.Fatal(err)
 	}
-	d := &dashboard{vaultKey: vaultKey, grants: *grants, idsGrants: *idsGrants, snap: snapshot{MaintenanceEnabled: *grants != "" || *idsGrants != "", IDSEnabled: *idsGrants != "", NginxEnabled: *grants != ""}, config: *config, hosts: hosts, address: ln.Addr().String(), key: hex.EncodeToString(key[:]), client: client()}
+	d := &dashboard{rotation: *rotation, vaultKey: vaultKey, grants: *grants, idsGrants: *idsGrants, snap: snapshot{MaintenanceEnabled: *grants != "" || *idsGrants != "", IDSEnabled: *idsGrants != "", NginxEnabled: *grants != ""}, config: *config, hosts: hosts, address: ln.Addr().String(), key: hex.EncodeToString(key[:]), client: client()}
 	if *passwords != "" {
 		d.passwords = *passwords
 		if _, e := d.readBook(); e != nil {
 			log.Fatal("请提供有效的加密密码簿和密钥")
+		}
+	}
+	if *accounts != "" {
+		if d.openAccounts(*accounts) != nil {
+			log.Fatal("无法打开成员账户，请核对密钥、文件锁和主机绑定")
 		}
 	}
 	if *routes != "" {

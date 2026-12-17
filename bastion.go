@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
@@ -26,7 +28,7 @@ func sessionLog(path string, cmd *exec.Cmd, jump, id, state string) error {
 	}
 	return f.Sync()
 }
-func runTerminal(hosts []host, id, audit string, minutes int) error {
+func runTerminal(hosts []host, id, audit string, minutes int, record string, key []byte) error {
 	c, e := terminalCommand(hosts, id)
 	if e != nil {
 		return e
@@ -51,6 +53,19 @@ func runTerminal(hosts []host, id, audit string, minutes int) error {
 		}
 	}
 	session := identifier()
+	var rec *recorder
+	if record != "" {
+		if audit == "" || len(key) != 32 || audit == record {
+			return errors.New("录像需要独立的 -audit 文件和 -key-file")
+		}
+		f, err := os.OpenFile(record, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		rec = &recorder{file: f, key: key, id: session, start: time.Now()}
+		fmt.Fprintln(os.Stderr, "正在录制终端输出，屏幕回显可能包含敏感信息。会话编号", session)
+	}
 	if audit != "" && sessionLog(audit, c, jump, session, "start") != nil {
 		return errors.New("无法写入会话审计")
 	}
@@ -58,7 +73,16 @@ func runTerminal(hosts []host, id, audit string, minutes int) error {
 	defer cancel()
 	process := exec.CommandContext(ctx, c.Path, c.Args[1:]...)
 	process.Stdin, process.Stdout, process.Stderr = c.Stdin, c.Stdout, c.Stderr
+	if rec != nil {
+		process.Stdout = io.MultiWriter(rec, c.Stdout)
+	}
 	e = process.Run()
+	if rec != nil {
+		_, err := rec.frame(nil, true)
+		if err != nil || rec.file.Sync() != nil {
+			e = errors.New("录像未完整保存")
+		}
+	}
 	state := "closed"
 	if e != nil {
 		state = "failed"

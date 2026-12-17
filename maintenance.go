@@ -177,7 +177,7 @@ func (d *dashboard) maintain(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "请选择主机和维护操作", 400)
 			return
 		}
-		grants, e := readHosts(d.grantFile(in.Command))
+		grants, e := loadHosts(d.grantFile(in.Command), d.vaultKey)
 		if e != nil {
 			http.Error(w, "维护授权文件无效", 409)
 			return
@@ -209,7 +209,7 @@ func (d *dashboard) maintain(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "计划已过期或确认不匹配", 409)
 				return
 			}
-			grants, e := readHosts(d.grantFile(b.Command))
+			grants, e := loadHosts(d.grantFile(b.Command), d.vaultKey)
 			for _, o := range b.Rows {
 				if e != nil || !slices.Contains(grants, o.peer) || o.Expires <= time.Now().Unix() {
 					http.Error(w, "维护授权已变化，请重新预检", 409)

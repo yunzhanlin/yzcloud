@@ -15,7 +15,7 @@ function selection(){
  el('preview').disabled=(idsOnly&&el('operation').value!=='ids-sync')||!size||saving||data?.Maintenance?.State==='处理中'||data?.Maintenance?.State==='待核对'
  el('count').textContent='已选 '+size+' 台'
  el('apply').disabled=!size||saving||!data||data.Running
- el('inspect').disabled=idsOnly||el('apply').disabled
+ el('inspect').disabled=data?.Role==='viewer'||idsOnly||el('apply').disabled
 }
 const states={ids:'仅 IDS',ok:'正常',warning:'告警',denied:'授权失效',offline:'连接失败',invalid:'采样异常'}
 const stamp=t=>new Date(t).toLocaleString('zh-CN',{hour12:false})
@@ -81,8 +81,8 @@ function render(){
   title.prepend(box)
   title.append(node('small',[r.Group,m?.hostname].filter(Boolean).join(' · ')))
   if(r.TerminalID&&/^[0-9a-f]{24}$/.test(r.TerminalID)){
-   const open=node('button','终端')
-   open.onclick=()=>{el('terminalName').textContent=r.Name;el('terminalCommand').value='yzcloud -terminal-id '+r.TerminalID;el('terminal').showModal();el('terminalCommand').select()}
+   const open=node('button',r.ViaJump?'堡垒机':'终端')
+   open.onclick=()=>{el('terminalName').textContent=r.Name;el('terminalCommand').value='yzcloud -terminal-id '+r.TerminalID+(r.ViaJump?' -audit ./sessions.jsonl':'')+(data.Encrypted?' -key-file KEY_FILE':'');el('terminal').showModal();el('terminalCommand').select()}
    title.append(open)
   }
   if(r.Reason)state.append(node('small',r.Reason))
@@ -101,6 +101,7 @@ function render(){
  showInspection()
  showMaintenance()
  showArchives(main)
+ renderMembers(main)
 }
 async function load(refresh=false){
  if(saving||pending||!refresh&&document.hidden)return
@@ -122,7 +123,7 @@ async function load(refresh=false){
   el('error').hidden=true;render()
  }catch(e){
   el('error').textContent=e.message;el('error').hidden=false
-  el('board').hidden=true;el('trends').replaceChildren();el('archives').hidden=true;el('scope').textContent='连接异常';el('inspection').hidden=true;el('maintenance').hidden=true;data=null;visible=[];selected.clear();selection();el('rows').replaceChildren();
+  el('book').hidden=true;el('bookSecret').value='';el('bookRows').replaceChildren();el('members').hidden=true;el('memberRows').replaceChildren();el('board').hidden=true;el('trends').replaceChildren();el('archives').hidden=true;el('scope').textContent='连接异常';el('inspection').hidden=true;el('maintenance').hidden=true;data=null;visible=[];selected.clear();selection();el('rows').replaceChildren();
  el('stats').replaceChildren();el('updated').textContent='';el('export').disabled=true;el('refresh').disabled=false
  }finally{pending=false}
 }
@@ -328,3 +329,84 @@ function renderBoard(){
 }
 el('rank').onchange=()=>{if(data)renderBoard()}
 el('historyDownload').onclick=()=>download('history',visible.map(r=>({name:r.Name,points:data.History?.[r.Name]||[]})))
+
+function renderMembers(main){
+ const restricted=!!data.Role
+ el('book').hidden=!main||!data.Passwords||restricted
+ el('members').hidden=!main||restricted
+ el('activities').hidden=el('refresh').hidden=restricted
+ el('target').parentElement.hidden=el('warn').parentElement.hidden=el('apply').hidden=restricted
+ el('inspect').hidden=data.Role==='viewer'
+ if(restricted){
+  el('scope').textContent=data.Account+' · '+(data.Role==='viewer'?'只读':'巡检')
+  return
+ }
+ el('scope').textContent+=data.Encrypted?' · 凭据已加密':' · 文件配置'
+ el('memberRows').replaceChildren(...(data.Members||[]).map(m=>{
+  const line=node('div','', 'board-controls')
+  const revoke=node('button','撤销')
+  revoke.onclick=()=>{if(confirm('撤销 '+m.Name+' 的访问授权？'))memberChange({Action:'revoke',ID:m.ID})}
+  line.append(node('strong',m.Name),node('span',m.Role==='viewer'?'只读':'巡检'),node('span',m.Hosts.join('、')),node('span',stamp(m.Expires*1000)+' 到期'),revoke)
+  return line
+ }))
+}
+async function memberChange(body){
+ if(!data||data.Role||saving)return
+ const msg=el('memberResult')
+ saving=true
+ try{
+  const res=await fetch('/api/access',{method:'POST',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:JSON.stringify(body)})
+  if(!res.ok){msg.textContent='请核对成员名称、授权范围和有效期';return}
+  if(body.Action==='issue'){
+   el('memberLink').value=location.origin+'/#'+(await res.json()).key
+   el('issued').showModal()
+   el('memberLink').select()
+  }
+  msg.textContent=body.Action==='issue'?'授权已签发':'访问权限已撤销'
+ }catch{msg.textContent='请求结果未确认，请核对成员列表'}
+ finally{saving=false;await load()}
+}
+el('issueMember').onclick=()=>{
+ const names=[...selected]
+ if(!names.length){el('memberResult').textContent='请先选择主机';return}
+ if(confirm('向 '+el('memberName').value+' 授权以下主机？\n'+names.join('\n')))memberChange({Action:'issue',Name:el('memberName').value,Role:el('memberRole').value,Minutes:Number(el('minutes').value),Hosts:names})
+}
+el('issued').onclose=()=>{el('memberLink').value=''}
+el('closeLink').onclick=()=>el('issued').close()
+
+let book,busyBook=false
+async function changeBook(body){
+ if(busyBook||!data?.Passwords)return
+ busyBook=true
+ const msg=el('bookNotice')
+ try{
+  const res=await fetch('/api/passwords',{method:body?'POST':'GET',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined})
+  if(!res.ok)throw Error(res.status===409?'记录已变化，请刷新':'无法读写密码簿，请核对输入和文件权限')
+  book=await res.json()
+  el('bookRows').replaceChildren(...book.items.map(item=>{
+   const line=node('div','','board-controls')
+   const remove=node('button','删除')
+   remove.onclick=()=>{if(confirm('删除 '+item.Host+' 的 '+item.Account+' 托管副本？'))changeBook({Action:'remove',Host:item.Host,Account:item.Account,Revision:book.revision})}
+   line.append(node('strong',item.Host),node('span',item.Account),node('span',stamp(item.Changed*1000)),remove)
+   return line
+  }))
+  msg.textContent='已托管 '+book.items.length+' 个账户'
+ }catch(e){book=null;msg.textContent=e.message;el('bookRows').replaceChildren()}
+ finally{busyBook=false}
+}
+el('book').ontoggle=()=>{
+ el('bookSecret').value=''
+ if(el('book').open&&data?.Passwords){
+  el('bookHost').replaceChildren(...data.Rows.map(r=>new Option(r.Name,r.Name)))
+  changeBook()
+ }
+}
+el('bookRefresh').onclick=()=>changeBook()
+el('bookSave').onclick=()=>{
+ const Host=el('bookHost').value,Account=el('bookUser').value.trim(),Password=el('bookSecret').value
+ if(!Host||!Account||!Password||!book||busyBook){el('bookNotice').textContent='请核对主机、账户及密码';return}
+ const existing=book.items.some(i=>i.Host===Host&&i.Account===Account)
+ if(existing&&!confirm('更新 '+Host+' 的 '+Account+' 托管密码？'))return
+ el('bookSecret').value=''
+ changeBook({Action:existing?'rotate':'create',Host,Account,Password,Revision:book.revision})
+}

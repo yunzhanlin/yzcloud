@@ -16,3 +16,8 @@
 
 !/archive.go
 !/archive_test.go
+!/vault.go
+!/access.go
+!/access_test.go
+!/bastion.go
+!/passwords.go

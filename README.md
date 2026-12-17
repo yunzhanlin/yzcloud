@@ -93,3 +93,32 @@ From 和 To 对应 hosts.json 的主机名。SSH 别名由云控机管理员在 
 ## 资产与趋势
 
 「资产管理」可按系统、架构、内核、主机名和分组筛选。监控大屏按 CPU、内存、磁盘、交换空间或一分钟负载排序。每台主机保留本次运行最近一小时内最多 120 个不同时间的有效样本。离线时当前值显示为未知，导出趋势仅包含当前筛选的主机名称、采样时间和指标。已配置交换空间时，使用率也参与主机阈值告警。
+
+## 凭据与托管密码
+
+默认保留原配置模式。启用托管时，使用操作系统私有目录，配置及密钥只允许所有者访问。密钥和密文分开保存并独立备份。以下命令在新的私有工作目录中运行，示例中的 hosts.json 是已有的主机配置。
+
+```sh
+umask 077
+./yzcloud -vault keygen -key-file /secure/yzcloud.key
+./yzcloud -vault seal -key-file /secure/yzcloud.key -in hosts.json -out hosts.enc
+printf '%s\n' '{"Revision":0,"Items":[]}' >empty.json
+./yzcloud -vault seal -key-file /secure/yzcloud.key -in empty.json -out passwords.enc
+./yzcloud -key-file /secure/yzcloud.key -config hosts.enc -passwords passwords.enc
+```
+
+指定 -key-file 后，主机配置和可选的 -grants、-ids-grants 都必须用同一密钥分别加密。应用设置写回时重新加密。加密使用 AES-256-GCM，每次生成独立随机数。原始输入文件保留，请在核对后按自己的密钥管理制度处理明文副本。密钥遗失无法恢复。
+
+管理员在「密码托管」中按主机和账户保存、更新、删除密码副本。密码只经本机授权会话提交，接口不会返回明文。变更对远端账户和 SSH 登录方式没有影响。需要本机离线恢复时，在私有目录执行以下命令。输出为包含全部密码的明文文件，权限 0600，不覆盖已有文件。
+
+```sh
+./yzcloud -vault unseal -key-file /secure/yzcloud.key -in passwords.enc -out restored.json
+```
+
+## 成员授权
+
+管理员勾选主机，为具名成员分配只读或巡检角色，有效期 1 至 1440 分钟。访问链接是临时凭据，仅显示一次，任何持有者均可使用。通过独立的本机浏览器会话或安全隧道交付，不要把链接写入工单。成员只能读取授权主机的当前状态、趋势与状态事件。巡检角色还可发起范围内的巡检。成员无权读写密码簿、签发授权、修改设置、维护服务或触发互备。撤销在下一次请求生效，退出服务清空临时授权。已受理的只读巡检不会被中止。
+
+## 堡垒机接入
+
+配置 terminal_ssh 的主机可另设 jump_ssh 指向已有 OpenSSH 跳板别名。两者不得相同。事先在本机核对两端主机公钥，在跳板别名中开启 StrictHostKeyChecking yes 并关闭 ForwardAgent。终端入口命令需带同一配置路径及密钥文件参数，并以 -audit 指定仅当前用户可读写的会话记录。-session-minutes 默认 60，允许 1 至 480。审计记录包含会话编号、本地 UID、连接别名、起止时间和退出状态，不录制终端输入输出。跳板用户权限、主机访问策略及会话录像由现有 SSH 基础设施管理。

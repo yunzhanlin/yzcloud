@@ -100,7 +100,7 @@ func (d *dashboard) persist(next []host) error {
 	if err != nil || !os.SameFile(locked, info) {
 		return errors.New("配置已变化")
 	}
-	current, err := readHosts(d.config)
+	current, err := loadHosts(d.config, d.vaultKey)
 	if err != nil || !slices.Equal(current, d.hosts) {
 		return errors.New("配置冲突")
 	}
@@ -109,9 +109,14 @@ func (d *dashboard) persist(next []host) error {
 		return err
 	}
 	defer os.Remove(f.Name())
-	enc := json.NewEncoder(f)
-	enc.SetIndent("", "  ")
-	err = enc.Encode(next)
+	raw, err := json.MarshalIndent(next, "", "  ")
+	defer clear(raw)
+	if err == nil && len(d.vaultKey) > 0 {
+		raw, err = protect(d.vaultKey, raw, true)
+	}
+	if err == nil {
+		_, err = f.Write(raw)
+	}
 	if err == nil {
 		err = f.Sync()
 	}
@@ -121,7 +126,7 @@ func (d *dashboard) persist(next []host) error {
 	if err != nil {
 		return err
 	}
-	check, err := readHosts(f.Name())
+	check, err := loadHosts(f.Name(), d.vaultKey)
 	if err != nil || !slices.Equal(next, check) {
 		return errors.New("写入校验失败")
 	}

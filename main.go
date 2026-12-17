@@ -34,6 +34,7 @@ type host struct {
 	URL         string `json:"url"`
 	Token       string `json:"token"`
 	Warn        int    `json:"warn"`
+	JumpSSH     string `json:"jump_ssh,omitempty"`
 	TerminalSSH string `json:"terminal_ssh,omitempty"`
 	IDSOnly     bool   `json:"ids_only,omitempty"`
 }
@@ -65,6 +66,7 @@ type metrics struct {
 	Sampled  time.Time `json:"sampled_at"`
 }
 type result struct {
+	ViaJump                    bool   `json:",omitempty"`
 	TerminalID                 string `json:",omitempty"`
 	Name, Group, State, Reason string
 	Warn                       int
@@ -76,6 +78,7 @@ type event struct {
 	Name, State, Reason string
 }
 type inspection struct {
+	owner            string
 	Started          time.Time
 	Finished         *time.Time
 	Total, Completed int
@@ -97,7 +100,11 @@ func (d *dashboard) logActivity(name, action, result, id string) {
 }
 
 type snapshot struct {
-	History map[string][]point `json:",omitempty"`
+	Passwords     bool
+	Role, Account string
+	Members       []member
+	Encrypted     bool
+	History       map[string][]point `json:",omitempty"`
 
 	Archives           []archiveStatus
 	Activities         []activity
@@ -113,6 +120,9 @@ type snapshot struct {
 	Running            bool
 }
 type dashboard struct {
+	passwords            string
+	vaultKey             []byte
+	users                map[string]member
 	routes               []archiveRoute
 	grants, idsGrants    string
 	mu                   sync.Mutex
@@ -126,17 +136,24 @@ type dashboard struct {
 
 var validKey = regexp.MustCompile("^[0-9a-f]{64}$")
 
-func readHosts(path string) ([]host, error) {
-	f, err := os.Open(path)
+func readHosts(path string) ([]host, error) { return loadHosts(path, nil) }
+func loadHosts(path string, key []byte) ([]host, error) {
+	raw, err := privateFile(path, 129<<10)
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > 128<<10 {
-		return nil, errors.New("配置需为私有文件，权限 0600，大小不超过 128 KiB")
+	defer clear(raw)
+	if len(key) > 0 {
+		raw, err = protect(key, raw, false)
+		if err != nil {
+			return nil, err
+		}
+		defer clear(raw)
 	}
-	d := json.NewDecoder(f)
+	if len(raw) > 128<<10 {
+		return nil, vaultErr
+	}
+	d := json.NewDecoder(bytes.NewReader(raw))
 	d.DisallowUnknownFields()
 	var hosts []host
 	if d.Decode(&hosts) != nil || d.Decode(new(any)) != io.EOF || len(hosts) < 1 || len(hosts) > 64 {
@@ -154,6 +171,9 @@ func readHosts(path string) ([]host, error) {
 			h.Warn = 90
 		}
 		u, e := url.Parse(h.URL)
+		if h.JumpSSH != "" && (h.TerminalSSH == "" || !aliasPattern.MatchString(h.JumpSSH) || h.JumpSSH == h.TerminalSSH) {
+			return nil, errors.New("跳板机或目标别名无效")
+		}
 		if h.TerminalSSH != "" && !aliasPattern.MatchString(h.TerminalSSH) {
 			return nil, fmt.Errorf("第 %d 台主机终端别名无效", i+1)
 		}
@@ -174,6 +194,7 @@ func poll(c *http.Client, h host) result {
 	r := result{Name: h.Name, Group: h.Group, Warn: h.Warn, State: "offline", Reason: "连接失败"}
 	if h.TerminalSSH != "" {
 		r.TerminalID = terminalID(h)
+		r.ViaJump = h.JumpSSH != ""
 	}
 	if h.IDSOnly {
 		r.State, r.Reason = "ids", "未配置资源监控"
@@ -286,7 +307,8 @@ func (d *dashboard) refresh() {
 	d.collect(nil)
 }
 
-func (d *dashboard) inspect(w http.ResponseWriter, r *http.Request) {
+func (d *dashboard) inspect(w http.ResponseWriter, r *http.Request) { d.inspectAs(w, r, "") }
+func (d *dashboard) inspectAs(w http.ResponseWriter, r *http.Request, hash string) {
 	if r.Method != "POST" || r.Header.Get("Origin") != "http://"+d.address || r.Header.Get("Content-Type") != "application/json" {
 		w.WriteHeader(403)
 		return
@@ -303,6 +325,20 @@ func (d *dashboard) inspect(w http.ResponseWriter, r *http.Request) {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	var who member
+	if hash != "" {
+		who = d.users[hash]
+		if who.Role != "operator" || who.Expires <= time.Now().Unix() {
+			w.WriteHeader(403)
+			return
+		}
+		for _, name := range req.Names {
+			if !slices.Contains(who.Hosts, name) {
+				w.WriteHeader(403)
+				return
+			}
+		}
+	}
 	if d.snap.Running || len(d.snap.Rows) != len(d.hosts) || *req.Revision != d.snap.Revision {
 		http.Error(w, "采样中或配置已更新，请刷新后重试", 409)
 		return
@@ -321,7 +357,12 @@ func (d *dashboard) inspect(w http.ResponseWriter, r *http.Request) {
 	}
 	d.manualAt = time.Now()
 	d.snap.Running = true
-	d.snap.Inspection = &inspection{Started: d.manualAt, Total: len(names)}
+	if hash != "" {
+		for name := range names {
+			d.logActivity(name, "巡检申请 · "+who.Name, "已受理", who.ID)
+		}
+	}
+	d.snap.Inspection = &inspection{owner: who.ID, Started: d.manualAt, Total: len(names)}
 	go d.collect(names)
 	w.WriteHeader(http.StatusAccepted)
 }
@@ -405,9 +446,17 @@ func (d *dashboard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch r.URL.Path {
-	case "/api/status", "/api/refresh", "/api/settings", "/api/inspect", "/api/maintenance", "/api/archive":
+	case "/api/passwords", "/api/access", "/api/status", "/api/refresh", "/api/settings", "/api/inspect", "/api/maintenance", "/api/archive":
 		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+d.key)) != 1 {
-			w.WriteHeader(401)
+			d.memberRequest(w, r)
+			return
+		}
+		if r.URL.Path == "/api/passwords" {
+			d.passwordAPI(w, r)
+			return
+		}
+		if r.URL.Path == "/api/access" {
+			d.access(w, r)
 			return
 		}
 		if r.URL.Path == "/api/archive" {
@@ -437,7 +486,18 @@ func (d *dashboard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		d.mu.Lock()
-		data, _ := json.Marshal(d.snap)
+		out := d.snap
+		out.Passwords = d.passwords != ""
+		out.Encrypted = len(d.vaultKey) > 0
+		for k, m := range d.users {
+			if m.Expires <= time.Now().Unix() {
+				delete(d.users, k)
+			} else {
+				out.Members = append(out.Members, m)
+			}
+		}
+		slices.SortFunc(out.Members, func(a, b member) int { return strings.Compare(a.Name, b.Name) })
+		data, _ := json.Marshal(out)
 		d.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		w.Write(data)
@@ -453,12 +513,18 @@ func (d *dashboard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 func terminalID(h host) string {
-	return sum([]byte(h.Name + "\x00" + h.URL + "\x00" + h.TerminalSSH))[:24]
+	return sum([]byte(h.JumpSSH + "\x00" + h.Name + "\x00" + h.URL + "\x00" + h.TerminalSSH))[:24]
 }
 func terminalCommand(hosts []host, id string) (*exec.Cmd, error) {
 	for _, h := range hosts {
 		if h.TerminalSSH != "" && aliasPattern.MatchString(h.TerminalSSH) && terminalID(h) == id {
 			c := exec.Command("ssh", "-t", "-oStrictHostKeyChecking=yes", "-oControlPath=none", "-oForwardAgent=no", "-oClearAllForwardings=yes", "-oForwardX11=no", "-oPermitLocalCommand=no", "-oRemoteCommand=none", "--", h.TerminalSSH)
+			if h.JumpSSH != "" {
+				if !aliasPattern.MatchString(h.JumpSSH) || h.JumpSSH == h.TerminalSSH {
+					return nil, errors.New("跳板机别名无效")
+				}
+				c.Args = slices.Insert(c.Args, len(c.Args)-2, "-J", h.JumpSSH)
+			}
 			c.Stdin, c.Stdout, c.Stderr = os.Stdin, os.Stdout, os.Stderr
 			return c, nil
 		}
@@ -466,6 +532,13 @@ func terminalCommand(hosts []host, id string) (*exec.Cmd, error) {
 	return nil, errors.New("终端入口未授权或主机信息已变化")
 }
 func main() {
+	passwords := flag.String("passwords", "", "加密的密码托管簿")
+	vault := flag.String("vault", "", "keygen、seal 或 unseal")
+	keyFile := flag.String("key-file", "", "独立的 32 字节托管密钥文件")
+	input := flag.String("in", "", "托管输入文件")
+	output := flag.String("out", "", "托管输出文件，不覆盖已有文件")
+	audit := flag.String("audit", "", "本机会话审计文件")
+	minutes := flag.Int("session-minutes", 60, "终端会话时长上限")
 	terminal := flag.String("terminal-id", "", "在当前终端连接指定主机")
 	routes := flag.String("archives", "", "互备任务文件")
 	peer := flag.Bool("archive-stdio", false, "仅处理一次 SSH 互备请求")
@@ -474,6 +547,21 @@ func main() {
 	config := flag.String("config", "hosts.json", "主机配置")
 	port := flag.Int("port", 17862, "本机端口")
 	flag.Parse()
+	if *vault != "" {
+		if e := vaultCommand(*vault, *keyFile, *input, *output); e != nil {
+			log.Fatal(e)
+		}
+		return
+	}
+	var vaultKey []byte
+	if *keyFile != "" {
+		var e error
+		vaultKey, e = privateFile(*keyFile, 32)
+		if e != nil || len(vaultKey) != 32 {
+			log.Fatal(vaultErr)
+		}
+		defer clear(vaultKey)
+	}
 	if *peer {
 		home, e := os.UserHomeDir()
 		if e != nil || os.Geteuid() == 0 || archivePeer(home+"/.yzcloud-archives", os.Stdin, os.Stdout) != nil {
@@ -481,7 +569,7 @@ func main() {
 		}
 		return
 	}
-	hosts, err := readHosts(*config)
+	hosts, err := loadHosts(*config, vaultKey)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -489,12 +577,8 @@ func main() {
 		if st, e := os.Stdin.Stat(); e != nil || st.Mode()&os.ModeCharDevice == 0 || flag.NArg() != 0 {
 			log.Fatal("需要在本机交互终端运行")
 		}
-		c, e := terminalCommand(hosts, *terminal)
-		if e != nil {
+		if e := runTerminal(hosts, *terminal, *audit, *minutes); e != nil {
 			log.Fatal(e)
-		}
-		if e = c.Run(); e != nil {
-			log.Fatal("终端连接结束，请核对 SSH 状态")
 		}
 		return
 	}
@@ -506,7 +590,13 @@ func main() {
 	if _, err = rand.Read(key[:]); err != nil {
 		log.Fatal(err)
 	}
-	d := &dashboard{grants: *grants, idsGrants: *idsGrants, snap: snapshot{MaintenanceEnabled: *grants != "" || *idsGrants != "", IDSEnabled: *idsGrants != "", NginxEnabled: *grants != ""}, config: *config, hosts: hosts, address: ln.Addr().String(), key: hex.EncodeToString(key[:]), client: client()}
+	d := &dashboard{vaultKey: vaultKey, grants: *grants, idsGrants: *idsGrants, snap: snapshot{MaintenanceEnabled: *grants != "" || *idsGrants != "", IDSEnabled: *idsGrants != "", NginxEnabled: *grants != ""}, config: *config, hosts: hosts, address: ln.Addr().String(), key: hex.EncodeToString(key[:]), client: client()}
+	if *passwords != "" {
+		d.passwords = *passwords
+		if _, e := d.readBook(); e != nil {
+			log.Fatal("请提供有效的加密密码簿和密钥")
+		}
+	}
 	if *routes != "" {
 		d.routes, d.snap.Archives, err = loadArchives(*routes, hosts)
 		if err != nil {
